@@ -5592,6 +5592,11 @@ def index():
     """Публичная витрина (лендинг беты)."""
     return _page("landing.html")
 
+@app.get("/os")
+def os_page():
+    """ABC OS — ретро-лаунчер (рабочий стол с иконками разделов), рядом с основным лендингом."""
+    return _page("os.html")
+
 @app.get("/app")
 def app_page():
     """Бета-приложение: свой бот + Phantom (Bot · Signals · Results)."""

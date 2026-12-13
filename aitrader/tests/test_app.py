@@ -2273,3 +2273,10 @@ def test_unmonitor_once_file(tmp_path, monkeypatch):
     (tmp_path / "unmonitor_once.json").write_text('{"pubkey": "local", "addresses": ["ZombieAddr"]}')
     appmod._unmonitor_once()
     assert appmod.ST.positions == [] and not (tmp_path / "unmonitor_once.json").exists()
+
+
+def test_os_page_served(tmp_path, monkeypatch):
+    """GET /os отдаёт ретро-лаунчер static/os.html."""
+    r = _mu_client(tmp_path, monkeypatch).get("/os")
+    assert r.status_code == 200
+    assert "ABC OS" in r.text
