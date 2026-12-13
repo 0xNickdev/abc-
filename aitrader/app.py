@@ -49,7 +49,7 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import agents  # команда агентов (бык/медведь/риск) поверх правил mid — тень или вето
 import zooai  # фильтр входа по модели ZOOAI (шансы роста/дев-дамп, отсев рагов)
@@ -61,6 +61,7 @@ import dexadapter  # реальные данные без ключей (GeckoTer
 import execution  # non-custodial：服务器只构建 tx，签名在浏览器（Phantom）
 import farm  # детектор ферм по кластеризации истории кошельков (gmgn portfolio activity)
 import gmgnguard  # общий ban-гейт + лимитер для всех вызовов gmgn-cli
+import copysnipe  # Copy & Snipe: бумажный копитрейдинг кошельков + снайп запусков девов (по своему потоку)
 import calls  # сканер коллов: X (getxapi) + публичные Telegram-каналы + автопоиск коллеров
 import kol  # Twitter/X KOL 信号（per-user opt-in）
 import layered  # слоёный запуск: кошельки запуска раздали токен переводами (сверка с RPC)
@@ -3788,6 +3789,10 @@ async def _lifespan(_app: FastAPI):
     threading.Thread(target=_health_loop, daemon=True).start()
     _unmonitor_once()                     # одноразовое снятие зомби-позиций оператором (файл в /data)
     learn.REC.start()                     # самообучение: вернуть неразмеченные образцы после рестарта
+    try:                                  # Copy & Snipe (бумага): хуки в поток + своя нить
+        copysnipe.start(pumpflow.FLOW, USERS_DIR)
+    except Exception as e:
+        print(f"[copysnipe] start failed: {e}")
     import venues
     venues.WATCH.start()                  # Raydium/Meteora/Orca от $200k → подписка стрима по токенам
     try:                                  # личные боты юзеров, включённые до рестарта
@@ -4852,6 +4857,62 @@ def api_bot_stop(x_wallet: str | None = WalletHeader, x_auth: str | None = AuthH
     _save_bot_state(sess)
     log("BOT", "ABC", "Autonomous loop stopped", mode=sess.mode)
     return dict(ok=True, **_bot_status(sess, x_auth))
+
+# ── Copy & Snipe (PAPER ONLY) ─────────────────────────────────────────────
+class CsConfigIn(BaseModel):
+    copy_: dict | None = Field(default=None, alias="copy")    # «copy» затеняет BaseModel.copy
+    snipe: dict | None = None
+
+class CsSourceIn(BaseModel):
+    kind: str
+    address: str
+    name: str | None = None
+    enabled: bool | None = None
+    size_sol: float | None = None
+    remove: bool = False
+
+class CsCloseIn(BaseModel):
+    id: int
+
+@app.get("/api/cs")
+def api_cs(x_wallet: str | None = WalletHeader):
+    """Copy & Snipe: настройки, открытые/закрытые бумажные сделки, статистика источников, журнал."""
+    sess = get_session(x_wallet)
+    return copysnipe.ENGINE.snapshot(sess.pubkey)
+
+@app.get("/api/cs/discover")
+def api_cs_discover(x_wallet: str | None = WalletHeader):
+    get_session(x_wallet)
+    return copysnipe.ENGINE.discover()
+
+@app.post("/api/cs/config")
+def api_cs_config(c: CsConfigIn, x_wallet: str | None = WalletHeader, x_auth: str | None = AuthHeader):
+    sess = get_session(x_wallet)
+    _guard_write(sess, x_auth)
+    try:
+        cfg = copysnipe.ENGINE.patch_config(sess.pubkey, c.model_dump(exclude_none=True, by_alias=True))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return dict(ok=True, cfg=cfg)
+
+@app.post("/api/cs/source")
+def api_cs_source(c: CsSourceIn, x_wallet: str | None = WalletHeader, x_auth: str | None = AuthHeader):
+    sess = get_session(x_wallet)
+    _guard_write(sess, x_auth)
+    try:
+        r = copysnipe.ENGINE.set_source(sess.pubkey, c.kind, c.address, name=c.name, enabled=c.enabled,
+                                        size_sol=c.size_sol, remove=c.remove)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from None
+    return dict(ok=True, **r)
+
+@app.post("/api/cs/close")
+def api_cs_close(c: CsCloseIn, x_wallet: str | None = WalletHeader, x_auth: str | None = AuthHeader):
+    sess = get_session(x_wallet)
+    _guard_write(sess, x_auth)
+    if not copysnipe.ENGINE.manual_close(sess.pubkey, c.id):
+        raise HTTPException(404, "position not found")
+    return dict(ok=True)
 
 @app.post("/api/bot/config")
 def api_bot_config(c: BotConfigIn, x_wallet: str | None = WalletHeader, x_auth: str | None = AuthHeader):

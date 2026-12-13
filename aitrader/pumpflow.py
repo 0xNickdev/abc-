@@ -519,6 +519,13 @@ class PumpFlow:
         self._wallets: dict[str, list] = {}        # кошелёк → сводка прибыли (про-трейдеры)
         self._watch: set[str] = set()              # токены вне pump.fun под наблюдением (venues.py)
         self.copy_events: collections.deque = collections.deque(maxlen=5000)   # (mint, кошелёк, ts)
+        # Copy & Snipe (copysnipe.py): хуки только кладут событие в очередь движка — нить потока дешёвая.
+        # keep — токены с открытой бумажной позицией Copy & Snipe (не путать с watch = монитор house-позиций)
+        self.trade_hook = None                     # (mint, кошелёк, is_buy, tokens, price_sol, ts)
+        self.create_hook = None                    # (mint, создатель, name, symbol, ts)
+        self.hook_users: set[str] = set()
+        self.hook_devs: set[str] = set()
+        self.keep: set[str] = set()
         self._creators_saved = time.time()
         self.stats = dict(state="off", gaps=0, tx=0, trades=0, amm_trades=0, creates=0, completes=0, rejects=0,
                           dropped=0, unmapped_pool=0, non_sol=0, verify_fail=0, lag_ms=None)
@@ -643,6 +650,11 @@ class PumpFlow:
         mf.created_ts, mf.create_slot = float(d["ts"]), slot
         mf.create_wall = now
         self.stats["creates"] += 1
+        if self.create_hook and mf.creator in self.hook_devs:
+            try:
+                self.create_hook(mf.mint, mf.creator, mf.name, mf.symbol, time.time())
+            except Exception:
+                pass
 
     def _after_trade(self, mf: MintFlow, old_px: float, is_buy: bool, lam: int, pool_sol: int, now: float):
         """Крупная продажа одной транзакцией → в shocks; токен под наблюдением → будим монитор."""
@@ -775,12 +787,18 @@ class PumpFlow:
             mf.tracked[user] = mf.tracked.get(user, 0) + (tokens if is_buy else -tokens)
             if is_buy:      # копи-тест (22.10): покупка кошелька из списка → образец «зайти следом»
                 self.copy_events.append((mf.mint, user, time.time()))
+        if self.trade_hook and user in self.hook_users:
+            try:
+                self.trade_hook(mf.mint, user, is_buy, tokens, mf.price_sol, time.time())
+            except Exception:
+                pass
 
     def _gc(self, now: float):
         self._last_gc = now
         # не выкидываем токены, по которым у нас ОТКРЫТА позиция (self.watch): иначе теряем цену,
         # позиция в мониторе зависает слепой (стоп/тейк не работают). Раг = сделка → поток оживёт.
-        dead = [m for m, mf in self._m.items() if now - mf.last_ts > KEEP_S and m not in self.watch]
+        dead = [m for m, mf in self._m.items() if now - mf.last_ts > KEEP_S and m not in self.watch
+                and m not in self.keep]
         for m in dead:
             self._remember_creator(self._m[m])
             del self._m[m]
@@ -791,7 +809,7 @@ class PumpFlow:
                 cut = now - 7 * 86400
                 self._wallets = {u: l for u, l in self._wallets.items() if l[1] >= 2 or l[4] >= cut}
         if len(self._m) > MAX_MINTS:
-            for m in sorted(self._m, key=lambda k: self._m[k].last_ts)[:len(self._m) - MAX_MINTS]:
+            for m in [k for k in sorted(self._m, key=lambda k: self._m[k].last_ts) if k not in self.keep][:len(self._m) - MAX_MINTS]:
                 del self._m[m]
         if len(self._dec) > 50000:
             self._dec.clear()

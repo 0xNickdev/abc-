@@ -1,0 +1,653 @@
+"""Copy & Snipe — бумажный (PAPER ONLY) копитрейдинг кошельков и снайп запусков выбранных девов.
+
+Движок общий на процесс, книги — по юзеру (pubkey). Источник событий — свой поток pumpflow.FLOW:
+  • trade_hook: сделка кошелька из FLOW.hook_users (лидеры + девы) → очередь движка;
+  • create_hook: создание токена девом из FLOW.hook_devs → очередь движка.
+Хуки только кладут кортеж в deque — нить потока остаётся дешёвой. Вся логика — в своей нити (шаг ~0.5 с).
+
+Модель исполнения (бумага, честно пессимистичная):
+  • вход: через entry_delay_s после сигнала (наша задержка), цена = цена потока в момент заполнения
+    × (1 + FEE + SLIP); нет цены в потоке → пропуск с причиной в журнале событий;
+  • выход: цена потока × (1 − FEE − SLIP);
+  • SL / TP / трейлинг считаются по рыночной цене потока относительно рыночной цены входа (без издержек),
+    издержки видны в итоговом PnL.
+Реальных ордеров нет и не будет в этом модуле.
+"""
+from __future__ import annotations
+
+import collections
+import copy as _copy
+import json
+import pathlib
+import re
+import statistics
+import threading
+import time
+
+FEE = 0.01               # комиссия площадки + приоритет, доля на сторону
+SLIP = 0.02              # проскальзывание, доля на сторону
+TICK_S = 0.5
+PUMP_SUPPLY = 1_000_000_000
+EVENTS_KEEP = 200
+TRADES_KEEP = 2000       # сколько закрытых сделок держим в памяти на юзера (файл — полный)
+BOUGHT_KEEP = 5000
+DISCOVER_TTL = 300
+HIT_MCAP_SOL = 350       # «попадание» дева: пик капы ≥ 350 SOL (~$20k)
+B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
+
+DEFAULTS = dict(
+    copy=dict(enabled=False, size_sol=0.2, max_open=8, entry_delay_s=2.0, buy_once_per_token=True,
+              min_mcap_sol=0.0, max_mcap_sol=0.0, exit_mirror=True, sl_pct=30.0, tp_pct=0.0, trail_pct=0.0,
+              max_hold_min=240.0),
+    snipe=dict(enabled=False, size_sol=0.1, max_open=5, entry_delay_s=1.5, sl_pct=35.0, tp_x=2.0, tp_sell_frac=0.5,
+               trail_pct=30.0, exit_on_dev_sell=True, max_hold_min=30.0, max_per_dev_per_hour=3),
+)
+# допустимые диапазоны (мин, макс, тип); bool — отдельно
+RANGES = {
+    "size_sol": (0.01, 5.0, float), "max_open": (1, 50, int), "entry_delay_s": (0.0, 30.0, float),
+    "min_mcap_sol": (0.0, 1e6, float), "max_mcap_sol": (0.0, 1e6, float), "sl_pct": (0.0, 95.0, float),
+    "tp_pct": (0.0, 10000.0, float), "trail_pct": (0.0, 95.0, float), "max_hold_min": (1.0, 10080.0, float),
+    "tp_x": (1.05, 100.0, float), "tp_sell_frac": (0.05, 1.0, float), "max_per_dev_per_hour": (1, 100, int),
+}
+
+
+def valid_address(a: str) -> bool:
+    return bool(a) and bool(B58.match(a))
+
+
+class Book:
+    """Книга одного юзера: настройки, открытые позиции, закрытые сделки, журнал событий."""
+
+    def __init__(self, pk: str, path: pathlib.Path | None):
+        self.pk = pk
+        self.dir = path
+        self.cfg = _copy.deepcopy(DEFAULTS)
+        self.leaders: list[dict] = []
+        self.devs: list[dict] = []
+        self.positions: list[dict] = []
+        self.trades: list[dict] = []
+        self.events: collections.deque = collections.deque(maxlen=EVENTS_KEEP)
+        self.bought: dict[str, float] = {}        # "лидер:минт" → ts (buy_once_per_token)
+        self.dev_hits: dict[str, list] = {}        # дев → ts наших снайп-входов (лимит в час)
+        self.next_id = 1
+        self.dirty = False
+
+    # ── диск ──
+    def _f(self, name):
+        return self.dir / name if self.dir else None
+
+    def load(self):
+        f = self._f("copysnipe.json")
+        if f and f.exists():
+            try:
+                d = json.loads(f.read_text())
+                for k in ("copy", "snipe"):
+                    self.cfg[k].update({kk: v for kk, v in (d.get("cfg", {}).get(k) or {}).items() if kk in DEFAULTS[k]})
+                self.leaders = list(d.get("leaders") or [])
+                self.devs = list(d.get("devs") or [])
+                self.positions = list(d.get("positions") or [])
+                self.bought = dict(d.get("bought") or {})
+                self.dev_hits = dict(d.get("dev_hits") or {})
+                self.next_id = int(d.get("next_id") or 1)
+            except (OSError, ValueError):
+                pass
+        t = self._f("copysnipe_trades.jsonl")
+        if t and t.exists():
+            try:
+                for line in t.read_text().splitlines()[-TRADES_KEEP:]:
+                    if line.strip():
+                        self.trades.append(json.loads(line))
+            except (OSError, ValueError):
+                pass
+
+    def save(self):
+        self.dirty = False
+        f = self._f("copysnipe.json")
+        if not f:
+            return
+        if len(self.bought) > BOUGHT_KEEP:
+            self.bought = dict(sorted(self.bought.items(), key=lambda kv: kv[1])[-BOUGHT_KEEP:])
+        d = dict(cfg=self.cfg, leaders=self.leaders, devs=self.devs, positions=self.positions,
+                 bought=self.bought, dev_hits=self.dev_hits, next_id=self.next_id)
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(d, separators=(",", ":")))
+            tmp.replace(f)
+        except OSError:
+            pass
+
+    def append_trade(self, rec: dict):
+        self.trades.append(rec)
+        del self.trades[:-TRADES_KEEP]
+        t = self._f("copysnipe_trades.jsonl")
+        if t:
+            try:
+                t.parent.mkdir(parents=True, exist_ok=True)
+                with t.open("a") as fh:
+                    fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
+
+    def log(self, ts, msg, kind="", src="", mint="", symbol=""):
+        self.events.append(dict(ts=round(ts, 1), kind=kind, src=src, mint=mint, symbol=symbol, msg=msg))
+
+    def source(self, kind: str, addr: str) -> dict | None:
+        for s in (self.leaders if kind == "copy" else self.devs):
+            if s.get("address") == addr:
+                return s
+        return None
+
+
+class CopySnipe:
+    def __init__(self, users_dir: pathlib.Path | None = None):
+        self.lock = threading.RLock()
+        self.q: collections.deque = collections.deque(maxlen=50000)
+        self.books: dict[str, Book] = {}
+        self.flow = None
+        self.users_dir = pathlib.Path(users_dir) if users_dir else None
+        self.pending: list[dict] = []              # заявки на вход, ждущие entry_delay_s
+        self.lbal: dict[tuple, int] = {}           # (лидер, минт) → токены, купленные с его входа (видим в потоке)
+        self.last_px: dict[str, float] = {}        # минт → последняя цена потока (для таймаута без цены)
+        self._thread = None
+        self._disc: dict = {}
+        self.stats = dict(events=0, last_event_ts=0.0, ticks=0, errors=0, error="")
+
+    # ── запуск / хуки ──
+    def start(self, flow, users_dir=None):
+        if users_dir:
+            self.users_dir = pathlib.Path(users_dir)
+        self.attach(flow)
+        self.load_all()
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="copysnipe")
+            self._thread.start()
+
+    def attach(self, flow):
+        self.flow = flow
+        flow.trade_hook = self._on_trade_ev
+        flow.create_hook = self._on_create_ev
+        self.rebuild_hooks()
+        self.rebuild_keep()
+
+    def _on_trade_ev(self, mint, user, is_buy, tokens, price_sol, ts):
+        self.q.append(("t", mint, user, bool(is_buy), int(tokens or 0), float(price_sol or 0), float(ts)))
+
+    def _on_create_ev(self, mint, creator, name, symbol, ts):
+        self.q.append(("c", mint, creator, name or "", symbol or "", float(ts)))
+
+    def load_all(self):
+        if not self.users_dir or not self.users_dir.exists():
+            return
+        with self.lock:
+            for d in self.users_dir.iterdir():
+                if (d / "copysnipe.json").exists() and d.name not in self.books:
+                    b = Book(d.name, d)
+                    b.load()
+                    self.books[d.name] = b
+            self.rebuild_hooks()
+            self.rebuild_keep()
+
+    def book(self, pk: str, create: bool = True) -> Book | None:
+        with self.lock:
+            b = self.books.get(pk)
+            if b is None and create:
+                b = Book(pk, (self.users_dir / pk) if self.users_dir else None)
+                b.load()
+                self.books[pk] = b
+            return b
+
+    def rebuild_hooks(self):
+        users, devs = set(), set()
+        with self.lock:
+            for b in self.books.values():
+                users.update(s["address"] for s in b.leaders if s.get("enabled", True))
+                d = {s["address"] for s in b.devs if s.get("enabled", True)}
+                devs |= d
+            users |= devs                          # продажи дева идут через trade_hook
+        if self.flow is not None:
+            self.flow.hook_users = users           # замена ссылки атомарна — нить потока не ловит полу-набор
+            self.flow.hook_devs = devs
+
+    def rebuild_keep(self):
+        with self.lock:
+            keep = {p["mint"] for b in self.books.values() for p in b.positions}
+        if self.flow is not None:
+            self.flow.keep = keep
+
+    # ── нить ──
+    def _loop(self):
+        while True:
+            try:
+                self.step()
+            except Exception as e:                 # одна битая запись не должна ронять движок
+                self.stats["errors"] += 1
+                self.stats["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            time.sleep(TICK_S)
+
+    def _price(self, mint):
+        try:
+            r = self.flow.price(mint) if self.flow is not None else None
+        except Exception:
+            r = None
+        if r and r[0] > 0:
+            self.last_px[mint] = r[0]
+            return r[0]
+        return None
+
+    def _sym(self, mint, fallback=""):
+        try:
+            mf = self.flow._m.get(mint)
+            return (mf.symbol or fallback) if mf else fallback
+        except Exception:
+            return fallback
+
+    def step(self, now: float | None = None):
+        now = time.time() if now is None else now
+        changed = False
+        with self.lock:
+            while self.q:
+                ev = self.q.popleft()
+                self.stats["events"] += 1
+                self.stats["last_event_ts"] = ev[-1]
+                if ev[0] == "t":
+                    changed |= self._handle_trade(*ev[1:])
+                else:
+                    changed |= self._handle_create(*ev[1:])
+            changed |= self._fill_pending(now)
+            changed |= self._check_exits(now)
+            for b in self.books.values():
+                if b.dirty:
+                    b.save()
+            self.stats["ticks"] += 1
+        if changed:
+            self.rebuild_keep()
+
+    # ── сигналы ──
+    def _open_count(self, b: Book, kind: str) -> int:
+        return (sum(1 for p in b.positions if p["kind"] == kind)
+                + sum(1 for q in self.pending if q["pk"] == b.pk and q["kind"] == kind))
+
+    def _handle_trade(self, mint, user, is_buy, tokens, px, ts) -> bool:
+        key = (user, mint)
+        before = self.lbal.get(key, 0)
+        if is_buy:
+            self.lbal[key] = before + tokens
+        else:
+            self.lbal[key] = max(0, before - tokens)
+            if self.lbal[key] == 0:
+                self.lbal.pop(key, None)
+        if len(self.lbal) > 200000:
+            self.lbal.clear()
+        frac = (tokens / before) if (not is_buy and before > 0) else None
+        sell_all = frac is None or frac >= 0.5
+        changed = False
+        for b in self.books.values():
+            sym = self._sym(mint)
+            # ── копи: лидер ──
+            src = b.source("copy", user)
+            if src and src.get("enabled", True):
+                c = b.cfg["copy"]
+                name = src.get("name") or user[:6]
+                if is_buy:
+                    if not c["enabled"]:
+                        pass
+                    elif c["buy_once_per_token"] and f"{user}:{mint}" in b.bought:
+                        b.log(ts, "skip: already bought", "copy", name, mint, sym)
+                    elif any(p["kind"] == "copy" and p["src"] == user and p["mint"] == mint for p in b.positions) or \
+                            any(q["pk"] == b.pk and q["src"] == user and q["mint"] == mint for q in self.pending):
+                        b.log(ts, "skip: position already open", "copy", name, mint, sym)
+                    elif self._open_count(b, "copy") >= int(c["max_open"]):
+                        b.log(ts, "skip: max_open", "copy", name, mint, sym)
+                    else:
+                        mc = px * PUMP_SUPPLY
+                        if c["min_mcap_sol"] and mc < c["min_mcap_sol"]:
+                            b.log(ts, f"skip: mcap {mc:.0f} SOL < min", "copy", name, mint, sym)
+                        elif c["max_mcap_sol"] and mc > c["max_mcap_sol"]:
+                            b.log(ts, f"skip: mcap {mc:.0f} SOL > max", "copy", name, mint, sym)
+                        else:
+                            size = float(src.get("size_sol") or c["size_sol"])
+                            self.pending.append(dict(pk=b.pk, kind="copy", src=user, src_name=name, mint=mint,
+                                                     symbol=sym, size_sol=size, sig_ts=ts,
+                                                     fill_at=ts + float(c["entry_delay_s"])))
+                            if c["buy_once_per_token"]:
+                                b.bought[f"{user}:{mint}"] = ts
+                                b.dirty = True
+                            b.log(ts, f"signal: leader bought, entering in {c['entry_delay_s']:g}s", "copy", name, mint, sym)
+                else:
+                    if sell_all:
+                        n0 = len(self.pending)
+                        self.pending = [q for q in self.pending
+                                        if not (q["pk"] == b.pk and q["src"] == user and q["mint"] == mint)]
+                        if len(self.pending) < n0:
+                            b.log(ts, "skip: leader sold before our fill", "copy", name, mint, sym)
+                    if c["exit_mirror"]:
+                        for p in [p for p in b.positions if p["kind"] == "copy" and p["src"] == user and p["mint"] == mint]:
+                            if sell_all:
+                                changed |= self._close(b, p, ts, "mirror")
+                            else:
+                                changed |= self._sell_part(b, p, frac, ts, "mirror")
+            # ── снайп: продажа дева ──
+            if not is_buy:
+                dsrc = b.source("snipe", user)
+                if dsrc and b.cfg["snipe"]["exit_on_dev_sell"]:
+                    for p in [p for p in b.positions if p["kind"] == "snipe" and p["src"] == user and p["mint"] == mint]:
+                        changed |= self._close(b, p, ts, "dev_sell")
+                    n0 = len(self.pending)
+                    self.pending = [q for q in self.pending
+                                    if not (q["pk"] == b.pk and q["kind"] == "snipe" and q["src"] == user and q["mint"] == mint)]
+                    if len(self.pending) < n0:
+                        b.log(ts, "skip: dev sold before our fill", "snipe", dsrc.get("name") or user[:6], mint, sym)
+        return changed
+
+    def _handle_create(self, mint, dev, name, symbol, ts) -> bool:
+        for b in self.books.values():
+            src = b.source("snipe", dev)
+            if not src or not src.get("enabled", True):
+                continue
+            c = b.cfg["snipe"]
+            sname = src.get("name") or dev[:6]
+            if not c["enabled"]:
+                continue
+            hits = [t for t in b.dev_hits.get(dev, []) if t > ts - 3600]
+            if len(hits) >= int(c["max_per_dev_per_hour"]):
+                b.log(ts, "skip: max_per_dev_per_hour", "snipe", sname, mint, symbol)
+                continue
+            if self._open_count(b, "snipe") >= int(c["max_open"]):
+                b.log(ts, "skip: max_open", "snipe", sname, mint, symbol)
+                continue
+            hits.append(ts)
+            b.dev_hits[dev] = hits
+            b.dirty = True
+            size = float(src.get("size_sol") or c["size_sol"])
+            self.pending.append(dict(pk=b.pk, kind="snipe", src=dev, src_name=sname, mint=mint, symbol=symbol,
+                                     size_sol=size, sig_ts=ts, fill_at=ts + float(c["entry_delay_s"])))
+            b.log(ts, f"signal: dev launched {symbol or mint[:6]}, entering in {c['entry_delay_s']:g}s",
+                  "snipe", sname, mint, symbol)
+        return False
+
+    # ── заполнение входов ──
+    def _fill_pending(self, now) -> bool:
+        due = [q for q in self.pending if q["fill_at"] <= now]
+        if not due:
+            return False
+        self.pending = [q for q in self.pending if q["fill_at"] > now]
+        changed = False
+        for q in due:
+            b = self.books.get(q["pk"])
+            if b is None:
+                continue
+            px = self._price(q["mint"])
+            sym = self._sym(q["mint"], q.get("symbol", ""))
+            if px is None:
+                b.log(now, "skip: no price in stream at fill time", q["kind"], q["src_name"], q["mint"], sym)
+                continue
+            entry = px * (1 + FEE + SLIP)
+            units = q["size_sol"] / entry
+            p = dict(id=b.next_id, kind=q["kind"], src=q["src"], src_name=q["src_name"], mint=q["mint"], symbol=sym,
+                     size_sol=q["size_sol"], ts_open=now, sig_ts=q["sig_ts"], raw_entry=px, entry_px=entry,
+                     units0=units, units=units, proceeds=0.0, peak_px=px, last_px=px, tp_done=False, paper=True)
+            b.next_id += 1
+            b.positions.append(p)
+            b.dirty = True
+            changed = True
+            b.log(now, f"entry: {q['size_sol']:g} SOL at {px:.3e} (paper, +{(FEE + SLIP) * 100:.0f}% costs)",
+                  q["kind"], q["src_name"], q["mint"], sym)
+        return changed
+
+    # ── выходы ──
+    def _sell_part(self, b: Book, p: dict, frac: float, ts: float, reason: str) -> bool:
+        frac = max(0.0, min(1.0, frac))
+        px = self._price(p["mint"]) or p.get("last_px") or p["raw_entry"]
+        u = p["units"] * frac
+        p["units"] -= u
+        p["proceeds"] += u * px * (1 - FEE - SLIP)
+        b.dirty = True
+        b.log(ts, f"exit {frac * 100:.0f}% ({reason})", p["kind"], p["src_name"], p["mint"], p["symbol"])
+        if p["units"] <= p["units0"] * 1e-6:
+            return self._finish(b, p, ts, reason)
+        return False
+
+    def _close(self, b: Book, p: dict, ts: float, reason: str) -> bool:
+        px = self._price(p["mint"]) or p.get("last_px") or p["raw_entry"]
+        p["proceeds"] += p["units"] * px * (1 - FEE - SLIP)
+        p["units"] = 0.0
+        return self._finish(b, p, ts, reason)
+
+    def _finish(self, b: Book, p: dict, ts: float, reason: str) -> bool:
+        if p in b.positions:
+            b.positions.remove(p)
+        pnl = p["proceeds"] - p["size_sol"]
+        rec = dict(id=p["id"], ts_open=round(p["ts_open"], 1), ts_close=round(ts, 1), kind=p["kind"], source=p["src"],
+                   source_name=p["src_name"], mint=p["mint"], symbol=p["symbol"], size_sol=p["size_sol"],
+                   entry_px=p["entry_px"], exit_px=p["proceeds"] / p["units0"] if p["units0"] else 0.0,
+                   pnl_sol=round(pnl, 6), pnl_pct=round(100 * pnl / p["size_sol"], 2) if p["size_sol"] else 0.0,
+                   peak_pct=round(100 * (p["peak_px"] / p["raw_entry"] - 1), 2) if p["raw_entry"] else 0.0,
+                   reason=reason, hold_s=round(ts - p["ts_open"], 1), paper=True)
+        b.append_trade(rec)
+        b.dirty = True
+        b.log(ts, f"closed ({reason}) {rec['pnl_pct']:+.1f}% / {pnl:+.4f} SOL", p["kind"], p["src_name"], p["mint"],
+              p["symbol"])
+        return True
+
+    def _check_exits(self, now) -> bool:
+        changed = False
+        for b in self.books.values():
+            for p in list(b.positions):
+                c = b.cfg[p["kind"]]
+                px = self._price(p["mint"])
+                if px is not None:
+                    p["last_px"] = px
+                    if px > p["peak_px"]:
+                        p["peak_px"] = px
+                        b.dirty = True
+                cur = px if px is not None else p["last_px"]
+                e = p["raw_entry"]
+                if now - p["ts_open"] >= float(c["max_hold_min"]) * 60:
+                    changed |= self._close(b, p, now, "timeout")
+                    continue
+                if px is None:
+                    continue
+                if c["sl_pct"] and cur <= e * (1 - c["sl_pct"] / 100):
+                    changed |= self._close(b, p, now, "sl")
+                    continue
+                if p["kind"] == "copy":
+                    if c["tp_pct"] and cur >= e * (1 + c["tp_pct"] / 100):
+                        changed |= self._close(b, p, now, "tp")
+                    elif c["trail_pct"] and p["peak_px"] > e and cur <= p["peak_px"] * (1 - c["trail_pct"] / 100):
+                        changed |= self._close(b, p, now, "trail")
+                else:
+                    if not p["tp_done"] and c["tp_x"] and cur >= e * c["tp_x"]:
+                        p["tp_done"] = True
+                        if c["tp_sell_frac"] >= 1:
+                            changed |= self._close(b, p, now, "tp")
+                        else:
+                            changed |= self._sell_part(b, p, c["tp_sell_frac"], now, "tp")
+                    elif p["tp_done"] and c["trail_pct"] and cur <= p["peak_px"] * (1 - c["trail_pct"] / 100):
+                        changed |= self._close(b, p, now, "trail")
+        return changed
+
+    # ── API-операции ──
+    def manual_close(self, pk: str, pid: int, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self.lock:
+            b = self.book(pk, create=False)
+            p = next((p for p in (b.positions if b else []) if p["id"] == pid), None)
+            if p is None:
+                return False
+            self._close(b, p, now, "manual")
+            b.save()
+        self.rebuild_keep()
+        return True
+
+    def patch_config(self, pk: str, patch: dict) -> dict:
+        """patch = {copy: {...}, snipe: {...}}; ValueError на неизвестный ключ / вне диапазона."""
+        clean = {}
+        for kind in ("copy", "snipe"):
+            for k, v in (patch.get(kind) or {}).items():
+                if k not in DEFAULTS[kind]:
+                    raise ValueError(f"{kind}.{k}: unknown setting")
+                if isinstance(DEFAULTS[kind][k], bool):
+                    if not isinstance(v, bool):
+                        raise ValueError(f"{kind}.{k}: true | false")
+                    clean.setdefault(kind, {})[k] = v
+                    continue
+                lo, hi, typ = RANGES[k]
+                try:
+                    x = typ(v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{kind}.{k}: number expected") from None
+                if not lo <= x <= hi and not (k == "tp_pct" and x == 0):
+                    raise ValueError(f"{kind}.{k}: {lo:g}–{hi:g}")
+                clean.setdefault(kind, {})[k] = x
+        with self.lock:
+            b = self.book(pk)
+            for kind, d in clean.items():
+                b.cfg[kind].update(d)
+            b.save()
+            return _copy.deepcopy(b.cfg)
+
+    def set_source(self, pk: str, kind: str, address: str, name=None, enabled=None, size_sol=None,
+                   remove: bool = False) -> dict:
+        kind = {"leader": "copy", "dev": "snipe", "copy": "copy", "snipe": "snipe"}.get(kind or "")
+        if not kind:
+            raise ValueError("kind: leader | dev")
+        address = (address or "").strip()
+        if not valid_address(address):
+            raise ValueError("address: base58, 32–44 chars")
+        if size_sol is not None:
+            size_sol = float(size_sol)
+            if size_sol and not 0.01 <= size_sol <= 5:
+                raise ValueError("size_sol: 0.01–5")
+        with self.lock:
+            b = self.book(pk)
+            lst = b.leaders if kind == "copy" else b.devs
+            s = b.source(kind, address)
+            if remove:
+                if s:
+                    lst.remove(s)
+            else:
+                if s is None:
+                    if len(lst) >= 200:
+                        raise ValueError("too many sources (200 max)")
+                    s = dict(address=address, name="", enabled=True, size_sol=None, added=round(time.time()))
+                    lst.append(s)
+                if name is not None:
+                    s["name"] = str(name).strip()[:32]
+                if enabled is not None:
+                    s["enabled"] = bool(enabled)
+                if size_sol is not None:
+                    s["size_sol"] = size_sol or None
+            b.save()
+        self.rebuild_hooks()
+        return dict(leaders=b.leaders, devs=b.devs)
+
+    # ── чтение ──
+    @staticmethod
+    def source_stats(trades: list) -> dict:
+        by: dict[str, list] = {}
+        for t in trades:
+            by.setdefault(t["source"], []).append(t)
+        out = {}
+        for s, ts in by.items():
+            out[s] = dict(n=len(ts), wins=sum(1 for t in ts if t["pnl_sol"] > 0),
+                          pnl_sol=round(sum(t["pnl_sol"] for t in ts), 4),
+                          avg_pnl_pct=round(sum(t["pnl_pct"] for t in ts) / len(ts), 2),
+                          median_hold_s=round(statistics.median(t["hold_s"] for t in ts), 1))
+        return out
+
+    def snapshot(self, pk: str, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        with self.lock:
+            b = self.books.get(pk) or Book(pk, None)
+            opens = []
+            for p in b.positions:
+                px = self._price(p["mint"]) or p["last_px"]
+                val = p["proceeds"] + p["units"] * px * (1 - FEE - SLIP)
+                opens.append(dict(id=p["id"], kind=p["kind"], source=p["src"], source_name=p["src_name"],
+                                  mint=p["mint"], symbol=p["symbol"], size_sol=p["size_sol"], entry_px=p["entry_px"],
+                                  now_px=px, now_pct=round(100 * (px / p["raw_entry"] - 1), 2),
+                                  peak_pct=round(100 * (p["peak_px"] / p["raw_entry"] - 1), 2),
+                                  pnl_sol=round(val - p["size_sol"], 6), left=round(p["units"] / p["units0"], 3),
+                                  tp_done=p["tp_done"], age_s=round(now - p["ts_open"]), paper=True))
+            trades = list(b.trades)
+            wins = sum(1 for t in trades if t["pnl_sol"] > 0)
+            fs = getattr(self.flow, "stats", {}) or {}
+            return dict(
+                paper=True, cfg=_copy.deepcopy(b.cfg), leaders=_copy.deepcopy(b.leaders), devs=_copy.deepcopy(b.devs),
+                open=opens, pending=sum(1 for q in self.pending if q["pk"] == pk),
+                trades=trades[-100:][::-1], stats=self.source_stats(trades),
+                totals=dict(n=len(trades), wins=wins, winrate=round(wins / len(trades), 3) if trades else None,
+                            pnl_sol=round(sum(t["pnl_sol"] for t in trades), 4), open=len(opens)),
+                events=list(b.events)[::-1],
+                health=dict(hooked_users=len(getattr(self.flow, "hook_users", ()) or ()),
+                            hooked_devs=len(getattr(self.flow, "hook_devs", ()) or ()),
+                            flow_state=fs.get("state", "off"), engine=self._thread is not None or self.flow is not None,
+                            events=self.stats["events"], last_event_ts=self.stats["last_event_ts"],
+                            errors=self.stats["errors"], fee=FEE, slip=SLIP),
+            )
+
+    # ── поиск кандидатов в потоке ──
+    def discover(self, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        if self._disc and now - self._disc.get("ts", 0) < DISCOVER_TTL:
+            return self._disc
+        self._disc = dict(ts=now, traders=top_traders(self.flow, now=now), devs=top_devs(self.flow, now=now))
+        return self._disc
+
+
+def _items(d):
+    for _ in range(5):                             # словарь потока меняется в другой нити
+        try:
+            return list(d.items())
+        except RuntimeError:
+            continue
+    return []
+
+
+def top_traders(flow, n: int = 100, now: float | None = None) -> list:
+    """Прибыльные кошельки по своему потоку: 20–5000 закрытых (выше — почти всегда арб/MEV-бот),
+    winrate ≥ 0.55, pnl ≥ 10 SOL, активность за 3 дня. Только pump.fun + PumpSwap, с начала учёта."""
+    now = time.time() if now is None else now
+    out = []
+    for addr, l in _items(getattr(flow, "_wallets", {}) or {}):
+        try:
+            pnl, closed, wins, vol, last = l[0], l[1], l[2], l[3], l[4]
+        except (TypeError, IndexError):
+            continue
+        if not 20 <= closed <= 5000 or pnl < 10e9 or now - last > 3 * 86400:
+            continue
+        wr = wins / closed
+        if wr < 0.55:
+            continue
+        out.append(dict(address=addr, pnl_sol=round(pnl / 1e9, 2), closed=closed, winrate=round(wr, 3),
+                        avg_pnl_sol=round(pnl / 1e9 / closed, 3), volume_sol=round(vol / 1e9, 1), last_ts=round(last)))
+    out.sort(key=lambda r: -r["pnl_sol"])
+    return out[:n]
+
+
+def top_devs(flow, n: int = 100, now: float | None = None) -> list:
+    """Девы с ≥3 запусками за 30 дней: попадания (пик ≥ 350 SOL капы), миграции, выходы дева, раги."""
+    now = time.time() if now is None else now
+    out = []
+    for addr, h in _items(getattr(flow, "_creators", {}) or {}):
+        h = [r for r in (h or []) if isinstance(r, dict) and now - r.get("ts", 0) <= 30 * 86400]
+        if len(h) < 3:
+            continue
+        peaks = [r.get("peak", 0) for r in h]
+        hit = sum(1 for p in peaks if p >= HIT_MCAP_SOL)
+        rugs = sum(1 for r in h if r.get("dev_out") and r.get("peak", 0) > 0 and r.get("last", 0) < 0.2 * r["peak"])
+        out.append(dict(address=addr, launches=len(h), hit=hit, hit_rate=round(hit / len(h), 3),
+                        migrated=sum(1 for r in h if r.get("done")),
+                        dev_out=round(sum(1 for r in h if r.get("dev_out")) / len(h), 3), rugs=rugs,
+                        best_peak_sol=round(max(peaks), 1), median_peak_sol=round(statistics.median(peaks), 1),
+                        last_ts=max(r.get("ts", 0) for r in h)))
+    out.sort(key=lambda r: (-r["hit"], -r["hit_rate"]))
+    return out[:n]
+
+
+ENGINE = CopySnipe()
+
+
+def start(flow, users_dir=None):
+    ENGINE.start(flow, users_dir)
