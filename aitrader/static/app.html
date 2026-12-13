@@ -7,7 +7,7 @@
 <meta name="description" content="Run your own Solana memecoin bot. Paper-trade first, go live with your Phantom wallet.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Doto:wght@600;800&family=Manrope:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Doto:wght@600;800&family=Manrope:wght@300;400;500;600;700&family=Pixelify+Sans:wght@400;500&family=Silkscreen:wght@400;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 :root{
   --bg:#050505; --ink:#fafafa; --muted:#a7a6a6; --nav:#b6b5b5; --strip:#8b8a8a; --dim:#5f5e5e;
@@ -446,19 +446,98 @@ details.adv[open] summary svg{transform:rotate(90deg)}
   .cs-add{flex-wrap:wrap}.cs-add .nm{flex:1 1 auto}.cs-t .hm{display:none}}
 @media (max-width:560px){.tabs{overflow-x:auto;justify-content:flex-start;scrollbar-width:none;max-width:100%}.tabs::-webkit-scrollbar{display:none}.tab{flex:none;padding:7px 13px}}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+
+/* ══ ABC OS skin: same look as the /os landing (pixel type, square pixel corners, mint accent) ══ */
+:root{
+  --bg:#0c0d0c; --ink:#f2f3ee; --muted:#a4a89f; --nav:#a4a89f; --strip:#7d8278; --dim:#5a5f57;
+  --line:#242824; --line2:#343a34; --glass:#121412; --glass2:#191c19;
+  --acc:#7ee2a8; --acc-ink:#04130a; --acc-d:#2a5a3e;
+  --r:0px;
+  --px:'Silkscreen',ui-monospace,monospace; --disp:'Pixelify Sans','Silkscreen',monospace; --mono:'IBM Plex Mono',ui-monospace,Menlo,monospace;
+  --cut:polygon(0 3px,3px 3px,3px 0,calc(100% - 3px) 0,calc(100% - 3px) 3px,100% 3px,100% calc(100% - 3px),calc(100% - 3px) calc(100% - 3px),calc(100% - 3px) 100%,3px 100%,3px calc(100% - 3px),0 calc(100% - 3px));
+}
+html{background:var(--bg)}
+body{font-family:var(--mono);font-size:14px;-webkit-font-smoothing:auto;cursor:url(/static/os/cursors/default.svg) 1 1,auto}
+p,h1,h2,h3,td,th,li,small,span{cursor:url(/static/os/cursors/select.svg) 9 15,text}
+a,button,[role=tab],label,select,a *,button *{cursor:url(/static/os/cursors/hover.svg) 9 1,pointer!important}
+:focus-visible{outline:2px solid var(--acc);border-radius:0}
+*,*::before,*::after{border-radius:0!important}
+
+/* backdrop: stars + the pixel forest from the landing */
+.atmo{background:#000}
+.atmo .stars{position:absolute;inset:0;opacity:.55;
+  background-image:radial-gradient(1px 1px at 20px 30px,#fff 98%,transparent),radial-gradient(1px 1px at 130px 80px,#cfd6d0 98%,transparent),
+  radial-gradient(1px 1px at 70px 150px,#fff 98%,transparent),radial-gradient(1px 1px at 180px 190px,#9aa39c 98%,transparent),
+  radial-gradient(2px 2px at 240px 60px,#fff 98%,transparent);background-size:260px 220px}
+.atmo .forest{position:absolute;left:0;right:0;bottom:0;height:min(32vw,460px);opacity:.42;
+  background:url(/static/os/footer-forest.png) center bottom/cover no-repeat;image-rendering:pixelated;
+  -webkit-mask-image:linear-gradient(to bottom,transparent,#000 45%);mask-image:linear-gradient(to bottom,transparent,#000 45%)}
+.atmo video{display:none}
+
+/* top bar */
+.top{background:rgba(12,13,12,.9);border-bottom:1px solid var(--line)}
+.brand{color:var(--acc)}
+.brand svg{width:22px;height:22px}
+.brand b{font:700 15px var(--px);letter-spacing:.08em}
+.tabs{background:var(--glass);border-color:var(--line);padding:3px;gap:2px}
+.tab{font:400 11px var(--px);letter-spacing:.08em;text-transform:uppercase;padding:8px 13px}
+.tab[aria-selected="true"]{background:var(--acc);color:var(--acc-ink)}
+.tab .badge{font-family:var(--px);font-weight:400}
+.seg{background:var(--glass);border-color:var(--line)}
+.seg button{font:400 10px var(--px);letter-spacing:.08em;text-transform:uppercase}
+.seg button[aria-pressed="true"]{background:var(--line2)}
+.seg button.live[aria-pressed="true"]{background:var(--acc)}
+
+/* buttons */
+.pill,.ghostbtn{font:700 11px var(--px);letter-spacing:.08em;text-transform:uppercase;clip-path:var(--cut)}
+.pill{background:var(--ink);color:#0b0b0b}
+.pill:hover:not(:disabled){background:#fff}
+.ghostbtn{border-color:var(--line2);clip-path:none}
+.ghostbtn:hover:not(:disabled){border-color:var(--acc);color:var(--acc);background:transparent}
+.wallet.on{clip-path:none;font-family:var(--mono);text-transform:none;letter-spacing:0;font-weight:500;font-size:12px}
+.wallet .dot{border-radius:0!important;box-shadow:0 0 6px var(--acc)}
+.iconbtn{border-color:var(--line2)}
+
+/* type */
+h1{font:400 clamp(32px,4.2vw,46px)/1.08 var(--disp);letter-spacing:0;color:#eef0ea}
+h2,.sechead h2{font:400 20px/1.2 var(--disp)}
+h3{font-family:var(--disp);font-weight:400}
+.lead{font-size:14.5px}
+.sechead small,.note,.fineprint{font-size:12px}
+.kpi span,.sig.head,.trades th,.cs th{font:400 10px var(--px);letter-spacing:.08em;text-transform:uppercase;color:var(--strip)}
+.kpi b,.card .pct{font-family:var(--disp)!important;font-weight:500!important}
+.kpi b .dp,.card .pct .dp{font-family:var(--disp)!important}
+.monthnav span{font:400 12px var(--px);letter-spacing:.06em;text-transform:uppercase}
+.eyebrow .chipw{font:400 10px var(--px);letter-spacing:.08em;text-transform:uppercase}
+
+/* panels: flat surface with a pixel frame + corner marks like the landing */
+.panel{background:rgba(18,20,18,.92);backdrop-filter:none;-webkit-backdrop-filter:none;border-color:var(--line);position:relative}
+.panel::before{content:"";position:absolute;inset:-1px;pointer-events:none;
+  background:linear-gradient(var(--line2),var(--line2)) 0 0/6px 1px,linear-gradient(var(--line2),var(--line2)) 0 0/1px 6px,
+  linear-gradient(var(--line2),var(--line2)) 100% 0/6px 1px,linear-gradient(var(--line2),var(--line2)) 100% 0/1px 6px,
+  linear-gradient(var(--line2),var(--line2)) 0 100%/6px 1px,linear-gradient(var(--line2),var(--line2)) 0 100%/1px 6px,
+  linear-gradient(var(--line2),var(--line2)) 100% 100%/6px 1px,linear-gradient(var(--line2),var(--line2)) 100% 100%/1px 6px;background-repeat:no-repeat}
+.step.cur{border-color:var(--acc-d);background:rgba(126,226,168,.05)}
+.step .n{font-family:var(--px);font-size:11px}
+.step.done .n{background:var(--acc);border-color:var(--acc)}
+.sheet{background:#111311!important;backdrop-filter:none;border-color:var(--line2)}
+.sheet h3{font:400 22px var(--disp)}
+.sheet input,.cs-in,input,select,textarea{border-radius:0!important;font-family:var(--mono)}
+.t{font:400 11px var(--px);letter-spacing:.06em;clip-path:var(--cut)}
+
+.cs-strip,.cs-box,.cs-lock{background:rgba(18,20,18,.94)!important;border-color:var(--line)!important}
+.cs-btn{font:400 10px var(--px);letter-spacing:.06em;text-transform:uppercase}
+.cs-sw::after{border-radius:0!important}
+.atmo .forest{opacity:.3}
+.cs{--csl:var(--line)!important;--css:rgba(18,20,18,.95)!important;--csh:#1d211d!important}
+/* chips / tags */
+.chip{font-size:11.5px}
+.pulse{border-radius:0!important}
 </style>
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="/" aria-label="abc home">
-    <svg viewBox="0 0 31.5 48.5" aria-hidden="true"><defs><linearGradient id="bg1" x1="8" y1="0" x2="34.1" y2="28.9" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#9e9e9e"/><stop offset=".28" stop-color="#a6a6a6"/><stop offset=".34" stop-color="#a3a3a3"/><stop offset=".40" stop-color="#3a3a3a"/>
-      <stop offset=".55" stop-color="#414141"/><stop offset=".60" stop-color="#7a7a7a"/><stop offset=".68" stop-color="#8e8e8e"/><stop offset=".80" stop-color="#a9a9a9"/>
-      <stop offset=".95" stop-color="#c4c4c4"/><stop offset="1" stop-color="#cccccc"/></linearGradient></defs>
-      <path d="M21.5 0 L21.5 19.5 L31.5 19.5 L31.5 29 L10 48.5 L10 28.5 L0.5 28.5 L0.5 18.5 Z" fill="url(#bg1)"/>
-      <rect x="0.5" y="18.5" width="9" height="10" fill="#fdfdfd"/><rect x="22" y="19.5" width="9.5" height="9.5" fill="#fdfdfd"/></svg>
-    <b>abc</b>
-  </a>
+  <a class="brand" href="/os" aria-label="ABC home"><svg viewBox="0 0 16 16" aria-hidden="true" style="shape-rendering:crispEdges"><path fill="currentColor" d="M1 4h4v1H1zM1 5h1v8H1zM4 5h1v8H4zM2 8h2v1H2zM6 4h3v1H6zM6 5h1v8H6zM9 5h1v3H9zM7 8h2v1H7zM9 9h1v3H9zM7 12h2v1H7zM11 4h4v1h-4zM11 5h1v7h-1zM11 12h4v1h-4z"/></svg><b>ABC</b></a>
   <nav class="tabs" role="tablist" aria-label="Sections">
     <button class="tab" role="tab" data-view="bot" aria-selected="true">Bot</button>
     <button class="tab" role="tab" data-view="signals" aria-selected="false">Signals<span class="badge" id="sigBadge" hidden></span></button>
@@ -477,8 +556,7 @@ details.adv[open] summary svg{transform:rotate(90deg)}
   </div>
 </header>
 
-<div class="atmo" aria-hidden="true"><video id="atmo" muted loop playsinline preload="auto" poster="/static/landing-poster.jpg">
-  <source src="https://d8j0ntlcm91z4.cloudfront.net/user_38xzZboKViGWJOttwIXH07lWA1P/hf_20260808_112712_da9d53df-6d27-4b12-bdf6-aa9dc2622bdf.mp4" type="video/mp4"></video></div>
+<div class="atmo" aria-hidden="true"><i class="stars"></i><i class="forest"></i></div>
 
 <div class="alert" id="alert" role="status"></div>
 
