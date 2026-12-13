@@ -128,6 +128,7 @@ h1.big{margin:0 auto 22px;max-width:920px;font:400 clamp(44px,7.4vw,92px)/1.02 v
 .wbody a{font-weight:500}
 #docs{left:35%;top:6%;width:min(400px,33%);max-height:80%;display:flex;flex-direction:column}
 #docs .wbody{overflow:auto}
+#docs[hidden],#live[hidden]{display:none}
 #live{left:18px;bottom:18px;width:300px}
 #live dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:0;font-size:12px}
 #live dt,#live dd{white-space:nowrap}
@@ -205,7 +206,7 @@ footer{position:relative;padding:70px 0 0;background:var(--bg)}
 .fgrid a{text-decoration:none;color:#d7dad2}
 .fgrid a:hover{color:var(--acc)}
 .fgrid .muted{color:var(--dim)}
-.forest{position:relative;height:min(46vw,520px);margin-top:60px}
+.forest{position:relative;height:max(220px,29.2vw);margin-top:40px}
 #forest,.forest-img{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated}
 .forest-img{object-fit:cover;object-position:center top}
 
@@ -684,6 +685,7 @@ document.querySelectorAll('[data-close]').forEach(b => b.onclick = () => closeWi
 document.querySelectorAll('[data-open]').forEach(b => b.addEventListener('click', e => {
   e.preventDefault(); if (b.closest('.site')) $('#screen').scrollIntoView({block:'center'}); openWin(b.dataset.open);
 }));
+if (innerWidth > 640) $('#docs').hidden = false;
 addEventListener('keydown', e => { if (e.key === 'Escape'){ closeMenus(); if (!$('#docs').hidden) closeWin('docs'); } });
 
 /* ---------- menus ---------- */
