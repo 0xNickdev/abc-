@@ -196,7 +196,8 @@ h2.h{margin:0 0 14px;font:400 clamp(32px,4.4vw,52px)/1.06 var(--disp);color:var(
 .final h2{margin:0 0 10px;font:400 clamp(30px,4vw,44px)/1.1 var(--disp)}
 .final p{color:var(--muted);margin:0 0 34px}
 .vframe{position:relative;display:inline-block;padding:30px}
-.vframe .vines{inset:0;background-repeat:repeat;background-size:auto 30px}
+.vframe .vines{inset:0 -40px;background-repeat:repeat-x;background-position:center top,center bottom;background-size:auto 34px}
+.vframe{padding:34px 0}
 .vframe .inner{position:relative;z-index:2;display:flex;gap:10px;padding:18px;background:var(--surf);border:1px solid var(--line2)}
 
 /* footer */
@@ -465,7 +466,7 @@ const vineTile = (() => {   // fallback pixel vine, 24x12 tile, accent green
   return `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns='http://www.w3.org/2000/svg' width='24' height='12' shape-rendering='crispEdges' fill='%237ee2a8'>${r}</svg>`).replace(/%2523/g,'%23')}")`;
 })();
 const vineImg = new Image();
-vineImg.onload = () => document.querySelectorAll('[data-vines]').forEach(v => v.style.backgroundImage = 'url(/static/os/vine-strip.png)');
+vineImg.onload = () => document.querySelectorAll('[data-vines]').forEach(v => v.style.backgroundImage = v.closest('.vframe') ? 'url(/static/os/vine-strip.png),url(/static/os/vine-strip.png)' : 'url(/static/os/vine-strip.png)');
 vineImg.onerror = () => document.querySelectorAll('[data-vines]').forEach(v => { v.style.backgroundImage = vineTile; v.style.backgroundSize = '48px 24px'; v.style.opacity = '.75'; });
 vineImg.src = '/static/os/vine-strip.png';
 
