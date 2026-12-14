@@ -191,6 +191,10 @@ _MIGRATION_PRESET = dict(PRESET, max_concurrent_positions=3, hard_stop_pct=0.15,
 _BREAKOUT_PRESET = dict(PRESET, max_concurrent_positions=3, hard_stop_pct=0.20, trailing_pct=0.20,
                         tp_ladder=[], kill_switch_consec_losses=4)
 
+# Graduated bot (14.12): пресет Balanced у HOTBOT; выходы задаёт bot.decide_exit (2× / откат 30%).
+_GRADUATED_PRESET = dict(PRESET, max_concurrent_positions=10, hard_stop_pct=0.30, trailing_pct=0.30,
+                         tp_ladder=[(1.00, 1.00)], kill_switch_consec_losses=1000)
+
 DEFAULT_STRATEGY = "abc_alpha_v1"
 STRATEGIES = {
     "abc_alpha_v1": _mk(
@@ -225,6 +229,13 @@ STRATEGIES = {
          "после +30% трейлинг 10%, всё на 2×, по цене входа, если не вырос за 10 минут; общий трейлинг 20%. "
          "Механика взята у HOTBOT; обкатка только на бумаге."),
         TRIGGER, _BREAKOUT_PRESET, PRESET_FILTERS, market="breakout"),
+    "graduated_v1": _mk(
+        "graduated_v1", "Graduated bot", "1.0",
+        ("Повтор пресета Balanced у HOTBOT: токены, перешедшие с кривой pump.fun на PumpSwap не позже "
+         "15 минут назад, ликвидность от $15K, 150+ держателей, 30+ покупателей за час, без кита и с малой "
+         "долей снайперов; покупка сразу по 0.5 SOL, до 10 позиций. Выход: всё на 2× или откат 30% от "
+         "максимума. Без нашей модели рагов; обкатка только на бумаге."),
+        TRIGGER, _GRADUATED_PRESET, PRESET_FILTERS, market="graduated"),
 }
 
 # Публичные описания для беты: ЧТО делает стратегия и как выходит — без порогов входа
@@ -265,6 +276,15 @@ PUBLIC = {
                   "The bot also sells after one large dump, when trading stops for 5 minutes, or on a 10% slide "
                   "with more sells than buys.",
         exit_label="20% trail · 2× target · 10 min floor", plan_picker=True),
+    "graduated_v1": dict(
+        name="Graduated bot", tagline="Buys coins that just left the curve. Paper only.",
+        description=("Buys pump.fun tokens within 15 minutes of graduating to PumpSwap, if they have "
+                     "$15K+ liquidity, 150+ holders, 30+ buyers in the last hour, no whale and few snipers. "
+                     "Buys right away, up to 10 coins at once. Experimental."),
+        activity="High", risk="High",
+        exit_note="Sells everything at 2×, or when the price falls 30% below its high since entry. "
+                  "Coins that go nowhere are sold after 4 hours. These exits are fixed.",
+        exit_label="2× · 30% trail"),
 }
 
 def _public_exits(preset: dict) -> dict:

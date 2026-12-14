@@ -370,7 +370,7 @@ class MintFlow:
                  "last_ts", "buckets", "recent", "users", "tracked", "dev_buy_sol", "dev_sell_sol",
                  "dev_sells", "dev_tok_in", "dev_tok_out", "dev_first_sell", "dev_last_sell", "dev_rebuy_sol",
                  "dev_rebuys", "dev_rebuy_delay", "bal", "reserve_tok", "pool_px", "cost", "candles", "ticks60", "peak_px",
-                 "create_wall", "launch_px", "launch_max10", "rpnl", "open_ts", "nsell", "slot_buyers", "snipers", "sniper_sol", "price_sol", "real_sol", "complete", "venue", "shocks", "odd_curve")
+                 "create_wall", "launch_px", "launch_max10", "rpnl", "open_ts", "nsell", "slot_buyers", "snipers", "sniper_sol", "price_sol", "real_sol", "complete", "venue", "shocks", "odd_curve", "grad_ts")
 
     def __init__(self, mint: str, now: float):
         self.mint = mint
@@ -413,6 +413,7 @@ class MintFlow:
         self.venue = "curve"
         self.shocks: collections.deque = collections.deque(maxlen=8)   # (ts, падение цены, доля SOL пула) — крупные продажи
         self.odd_curve = False                      # нестандартная кривая (mayhem-агент: k плывёт, саплай 2 млрд)
+        self.grad_ts = 0.0                          # когда МЫ увидели миграцию с кривой (0 = не видели)
 
     def add(self, now: float, slot: int, is_buy: bool, lamports: int, tokens: int, user: str):
         """Учёт сделки. Для продажи из позиции с известной себестоимостью → (pnl_лампорты, закрыта)."""
@@ -630,6 +631,7 @@ class PumpFlow:
                     mf = self._m.get(d["mint"])
                     if mf:
                         mf.complete = True
+                        mf.grad_ts = mf.grad_ts or now
                     self.stats["completes"] += 1
             if now - self._last_gc > 30:
                 self._gc(now)
@@ -745,6 +747,8 @@ class PumpFlow:
             if len(mf.pool_px) > 8:
                 for k in sorted(mf.pool_px, key=lambda k: mf.pool_px[k][3])[:len(mf.pool_px) - 8]:
                     mf.pool_px.pop(k, None)
+        if not mf.grad_ts and mf.real_sol > 0:      # видели его на кривой → первая сделка в пуле = миграция
+            mf.grad_ts = now
         mf.venue = "amm"
         mf.complete = True
         mf.tick_price(now)
@@ -1272,6 +1276,23 @@ class PumpFlow:
                     out.append((mf.mint, round(mcap, 1), liq))
         out.sort(key=lambda r: r[1])             # с меньших кап: целевой диапазон $200k+ первым,
         return out                               # гиганты на миллиарды не съедают лимит выборки
+
+    def graduated_candidates(self, max_age_s: float, min_liq_sol: float, active_s: float = 300) -> list[tuple]:
+        """Рынок Graduated (пресет Balanced у HOTBOT): pump-токены, которые МЫ видели мигрирующими
+        с кривой не позже max_age_s назад и уже торгуются в пуле. → [(mint, mcap_sol, liq_sol, grad_age_s)]."""
+        now = time.time()
+        out = []
+        with self._lock:
+            for mf in self._m.values():
+                if not mf.grad_ts or now - mf.grad_ts > max_age_s or mf.venue != "amm" or mf.price_sol <= 0:
+                    continue
+                if not mf.mint.endswith("pump") or mf.odd_curve or now - mf.last_ts > active_s:
+                    continue
+                liq = self._liq_sol(mf, now)
+                if liq >= min_liq_sol:
+                    out.append((mf.mint, round(mf.price_sol * PUMP_SUPPLY, 1), liq, round(now - mf.grad_ts, 1)))
+        out.sort(key=lambda r: r[3])
+        return out
 
     def graduated(self, mint: str) -> bool:
         """Токен дошёл до конца кривой / уже торгуется на PumpSwap (для выхода рынка migration)."""

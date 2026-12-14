@@ -2557,6 +2557,40 @@ BRK_HOT = dict(flow_age_max_s=float(os.getenv("ABC_BRK_AGE_MAX_S", "0") or 0),
                flow_br5m_min=float(os.getenv("ABC_BRK_BR5M_MIN", "0") or 0),
                flow_net5m_min=float(os.getenv("ABC_BRK_NET5M_MIN", "0") or 0))
 
+# Graduated bot (14.12, юзер): пресет Balanced у HOTBOT — токены, мигрировавшие с кривой не позже 15 мин
+# назад, ликвидность от $15K, 150+ держателей, 30+ покупателей за час, без кита и с малой долей снайперов;
+# покупка сразу, выход: всё на 2× или откат 30% от максимума. Их пороги «кит/снайперы» закрыты — берём их
+# открытые дефолты (топ-10 ≤25% у молодых, бандлеры 40%). Без нашей модели рагов (она обучена на $200k+)
+# и без агентов — проверяем ИХ правила как есть. Только бумага.
+GRAD_MAX_AGE_S = float(os.getenv("ABC_GRAD_MAX_AGE_S", "900") or 900)
+GRAD_MIN_LIQ = float(os.getenv("ABC_GRAD_MIN_LIQ", "15000") or 0)
+GRAD_HOLDERS = int(os.getenv("ABC_GRAD_HOLDERS", "150") or 0)
+GRAD_BUYERS_H1 = int(os.getenv("ABC_GRAD_BUYERS_H1", "30") or 0)
+GRAD_TOP10_MAX = float(os.getenv("ABC_GRAD_TOP10_MAX", "25") or 0)
+GRAD_TOP1_MAX = float(os.getenv("ABC_GRAD_TOP1_MAX", "10") or 0)
+GRAD_SNIPERS_MAX = float(os.getenv("ABC_GRAD_SNIPERS_MAX", "40") or 0)
+GRAD_SIZE_SOL = float(os.getenv("ABC_GRAD_SIZE_SOL", "0.5") or 0)
+
+def _grad_rules(snap: dict, uniq_h1) -> str | None:
+    """Причина отказа по правилам Graduated (пресет Balanced HOTBOT) или None."""
+    def num(k):
+        try:
+            v = snap.get(k)
+            return None if v is None else float(v)
+        except (TypeError, ValueError):
+            return None
+    h = num("holders_obs")
+    if GRAD_HOLDERS and (h is None or h < GRAD_HOLDERS):
+        return "holders" if h is not None else "holders_unknown"
+    if GRAD_BUYERS_H1 and (uniq_h1 is None or uniq_h1 < GRAD_BUYERS_H1):
+        return "buyers_h1"
+    for k, lim, name in (("top10_supply_pct", GRAD_TOP10_MAX, "top10"), ("top1_supply_pct", GRAD_TOP1_MAX, "whale"),
+                         ("sniper_supply_pct", GRAD_SNIPERS_MAX, "snipers")):
+        v = num(k)
+        if lim and v is not None and v > lim:
+            return name
+    return None
+
 def _markets() -> dict:
     """Профили рынков для общего сканера. Читаются на каждом тике (переключение на лету)."""
     return dict(
@@ -2569,6 +2603,9 @@ def _markets() -> dict:
                        size=MIG_SIZE_SOL, label="migration", strat="Migration", tag="MIGR",
                        curve=True, amm=False, agents=False, std_curve=True, curve_min_age_s=300.0,
                        curve_min_sol=MIG_MIN_CURVE_SOL, curve_max_sol=MIG_MAX_CURVE_SOL),
+        graduated=dict(min_mcap=0.0, max_mcap=1e12, min_liq=GRAD_MIN_LIQ, max_age_h=1e6, delay_s=0.0,
+                       size=GRAD_SIZE_SOL, label="graduated", strat="Graduated", tag="GRAD", amm=False,
+                       agents=False, grad=dict(max_age_s=GRAD_MAX_AGE_S)),
         # Breakout (11.11, вход SniperBot у HOTBOT): тот же рынок и фильтры, что mid, но покупка только на
         # пробое тихого диапазона при живой торговле; без задержки входа.
         breakout=dict(min_mcap=MID_MIN_MCAP, max_mcap=max(MID_MAX_MCAP, BRK_MAX_MCAP), min_liq=MID_MIN_LIQ,
@@ -2776,6 +2813,11 @@ def screen_market(chain: str, s: UserSession | None = None, mkt: str = "mid") ->
             min_age_s=MK.get("curve_min_age_s", 300), max_age_s=MK["max_age_h"] * 3600,
             min_real_sol=MK.get("curve_min_sol", 0.0), max_real_sol=MK.get("curve_max_sol", 0.0),
             std_only=bool(MK.get("std_curve")))]
+    grad_age: dict[str, float] = {}
+    if MK.get("grad"):                                 # Graduated: только что мигрировавшие (миграцию видел поток)
+        for c in pumpflow.FLOW.graduated_candidates(MK["grad"]["max_age_s"], (MK["min_liq"] / 2) / rate):
+            cands.append(c[0])
+            grad_age[c[0]] = c[3]
     try:
         import venues
         for m in (venues.WATCH.mints() if amm else ()):
@@ -2817,6 +2859,17 @@ def screen_market(chain: str, s: UserSession | None = None, mkt: str = "mid") ->
         # SHAVCOIN −56% в первую минуту). Без живых данных потока по токену — не входим.
         snap = pumpflow.FLOW.entry_snapshot(m) or {}
         if flow_warm < FLOW_WARM_S or not ((snap.get("5m") or {}).get("b")):
+            continue
+        if MK.get("grad"):                             # свои правила пресета, без модели рагов/агентов
+            h1 = pumpflow.FLOW.metrics(m, 3600) or {}
+            why = _grad_rules(snap, h1.get("unique_buyers"))
+            if why:
+                hot_cut[why] = hot_cut.get(why, 0) + 1
+                continue
+            fm = dict(fm, fit=_fit_score(snap), grad_age_s=grad_age.get(m), holders=snap.get("holders_obs"),
+                      top10=snap.get("top10_supply_pct"), snipers=snap.get("sniper_supply_pct"),
+                      buyers_h1=h1.get("unique_buyers"))
+            rows.append((d.get("vol_h1") or 0, m, d, fm))
             continue
         # модель рагов (17.10): отсекаем 30% самых рискованных — раги у молодых 4.6% → 0.2%
         rug = rugmodel.score(dexd or d, snap)          # модель обучена на полях DexScreener — им и кормим
@@ -2927,6 +2980,9 @@ def screen_market(chain: str, s: UserSession | None = None, mkt: str = "mid") ->
                      buys_h1=d.get("buys_h1"), sells_h1=d.get("sells_h1"), chg_h1=d.get("chg_h1"),
                      dex=d.get("dex"), buy_ratio=fm.get("buy_ratio"), unique_buyers_5m=fm.get("unique_buyers"),
                      rug_p=fm.get("rug_p"), fit=fm.get("fit"), layered_moved=fm.get("layered_moved"))
+        if fm.get("grad_age_s") is not None or MK.get("grad"):
+            feats.update(grad_age_s=fm.get("grad_age_s"), holders=fm.get("holders"), top10=fm.get("top10"),
+                         snipers=fm.get("snipers"), buyers_h1=fm.get("buyers_h1"))
         if fm.get("brk_range") is not None:            # параметры пробоя — в признаки сделки (сверка с исходом)
             feats.update(brk_range=fm["brk_range"], brk_over=fm["brk_over"], brk_buyers=fm["brk_buyers"],
                          act_buckets=fm["act_buckets"])
@@ -2944,7 +3000,7 @@ def screen_market(chain: str, s: UserSession | None = None, mkt: str = "mid") ->
         # 21.11: у бота есть свой тихий порог доли покупок (0.65) при выборе входа — после отключения br5m
         # у Breakout он молча съел 13 из 15 проходов. Рынок со своим порогом br5m передаёт его и туда.
         own_br = ({"min_buy_ratio": MK["hot"]["flow_br5m_min"]}
-                  if "flow_br5m_min" in (MK.get("hot") or {}) else {})
+                  if "flow_br5m_min" in (MK.get("hot") or {}) else {"min_buy_ratio": 0} if MK.get("grad") else {})
         decisions.append(dict(decision=dict(symbol=sym, address=m, action="ACTION", reason=f"{MK['label']} market: HOTBOT rules",
                                             size_sol=size, priority=100, features=feats, **own_br,
                                             abc=dict(triggered=True, score=float(vol), strategy=MK["strat"])),
@@ -4931,7 +4987,7 @@ def api_bot_config(c: BotConfigIn, x_wallet: str | None = WalletHeader, x_auth: 
     if "poll_s" in patch:                          # 0/минус = busy-loop по GMGN (бан IP)
         patch["poll_s"] = max(5.0, float(patch["poll_s"]))
     if "market" in patch and patch["market"] not in (*bot.FLOW_MARKETS, "fresh"):
-        raise HTTPException(400, "market: mid | snipe | migration | breakout | fresh")
+        raise HTTPException(400, "market: mid | snipe | migration | breakout | graduated | fresh")
     if "brk_plan" in patch and patch["brk_plan"] not in bot.EXIT_PLANS:
         raise HTTPException(400, "brk_plan: " + " | ".join(bot.EXIT_PLANS))
     if "brk_trail" in patch and not 0.05 <= float(patch["brk_trail"]) <= 0.49:

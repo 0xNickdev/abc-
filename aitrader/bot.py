@@ -23,9 +23,9 @@ import time
 from dataclasses import dataclass
 
 # Рынки, которые идут через свой поток (pumpflow), а не через GMGN-скан.
-FLOW_MARKETS = ("mid", "snipe", "migration", "breakout")
+FLOW_MARKETS = ("mid", "snipe", "migration", "breakout", "graduated")
 # Рынки на обкатке: в LIVE вход закрыт, пока бумага не покажет плюс.
-PAPER_ONLY_MARKETS = ("migration", "breakout")
+PAPER_ONLY_MARKETS = ("migration", "breakout", "graduated")
 
 # 机器人自身的执行参数（与 strategy.PRESET / app.CFG 的风控参数互补，不重复其值）。
 CFG = {
@@ -74,6 +74,10 @@ CFG = {
     "mig_max_hold_s": float(os.getenv("ABC_MIG_MAX_HOLD_S", "1200") or 1200),
     # Breakout bot (11.11, механика HOTBOT): вход на пробое тихого диапазона, выход — именованный план
     # (EXIT_PLANS) над всегда включённым трейлингом от максимума; плюс выходы по тишине и сливу.
+    # Graduated (пресет Balanced HOTBOT): всё на 2×, откат 30% от максимума; потолок удержания — наш (у них нет).
+    "grad_tp": float(os.getenv("ABC_GRAD_TP", "1.0") or 1.0),
+    "grad_trail": float(os.getenv("ABC_GRAD_TRAIL", "0.30") or 0.30),
+    "grad_max_hold_s": float(os.getenv("ABC_GRAD_MAX_HOLD_S", "14400") or 0),
     "brk_plan": os.getenv("ABC_BRK_PLAN", "clip").strip() or "clip",
     "brk_trail": float(os.getenv("ABC_BRK_TRAIL", "0.20") or 0.20),
     "brk_no_trade_s": float(os.getenv("ABC_BRK_NO_TRADE_S", "300") or 0),
@@ -272,6 +276,19 @@ def decide_exit(pos: dict, severity, risk_cfg: dict, bot_cfg: dict | None = None
         held = time.time() - float(pos.get("opened_ts") or time.time())
         if held >= float(bc.get("mig_max_hold_s", 1200)):
             return ExitDecision("SELL", 1.0, f"Migration time exit after {held / 60:.0f}m, PnL {pnl:+.0%}")
+        return ExitDecision("HOLD", 0.0, "")
+    if pos.get("market") == "graduated":            # пресет Balanced HOTBOT: всё на 2× или откат от максимума
+        tp, tr = float(bc.get("grad_tp", 1.0)), float(bc.get("grad_trail", 0.30))
+        if pnl >= tp:
+            return ExitDecision("SELL", 1.0, f"Graduated take profit: PnL {pnl:+.0%} ≥ +{tp:.0%}")
+        top = max(peak, 0.0)                        # от максимума с момента входа (сам вход тоже максимум)
+        dd = 1.0 - (1.0 + pnl) / (1.0 + top)
+        if dd >= tr - stop_cost(pos, bc):
+            return ExitDecision("SELL", 1.0, f"Graduated trailing stop: peak {top:+.0%}, drawdown {dd:.0%} ≥ {tr:.0%}, PnL {pnl:+.0%}")
+        held = time.time() - float(pos.get("opened_ts") or time.time())
+        mh = float(bc.get("grad_max_hold_s", 0))
+        if mh > 0 and held >= mh:
+            return ExitDecision("SELL", 1.0, f"Graduated time exit after {held / 3600:.1f}h, PnL {pnl:+.0%}")
         return ExitDecision("HOLD", 0.0, "")
     if pos.get("market") == "breakout":             # вход на пробое: план выхода + выходы по потоку
         sh = pos.get("flow_shock")
