@@ -1951,8 +1951,8 @@ function csSpark(trades) {
 }
 const CS_FIELDS = {
   copy: [['size_sol', 'Size, SOL', .01], ['max_open', 'Max open', 1], ['entry_delay_s', 'Delay, s', .1], ['sl_pct', 'Stop loss, %', 1],
-    ['tp_pct', 'Take profit, % (0 off)', 1], ['trail_pct', 'Trail from peak, % (0 off)', 1], ['max_hold_min', 'Max hold, min', 1],
-    ['min_mcap_sol', 'Min mcap, SOL (0 off)', 1], ['max_mcap_sol', 'Max mcap, SOL (0 off)', 1], ['exit_mirror', 'Mirror leader exits'], ['buy_once_per_token', 'Buy each token once']],
+    ['tp_pct', 'Take profit, % (0 off)', 1], ['trail_pct', 'Trail after take profit, % (0 off)', 1], ['max_hold_min', 'Max hold, min', 1],
+    ['min_mcap_sol', 'Min mcap, SOL (0 off)', 1], ['max_mcap_sol', 'Max mcap, SOL (0 off)', 1], ['exit_mirror', 'Mirror leader exits'], ['tp_body', 'At take profit sell only the stake'], ['buy_once_per_token', 'Buy each token once']],
   snipe: [['size_sol', 'Size, SOL', .01], ['max_open', 'Max open', 1], ['entry_delay_s', 'Delay, s', .1], ['sl_pct', 'Stop loss, %', 1],
     ['tp_x', 'Take profit at x', .1], ['tp_sell_frac', 'Sell at TP (share)', .05], ['trail_pct', 'Trail rest, %', 1], ['max_hold_min', 'Max hold, min', 1],
     ['max_per_dev_per_hour', 'Max per dev / hour', 1], ['exit_on_dev_sell', 'Exit when dev sells']],

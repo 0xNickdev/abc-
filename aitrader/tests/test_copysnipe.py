@@ -320,3 +320,56 @@ def test_copy_skips_mayhem_and_premium_and_records_feats(tmp_path):
     sell(e, f, 310, 1000, mint=m3)
     e.step(now=310)
     assert e.books[PK].trades[-1]["feats"]["premium_pct"] == 0.0
+
+
+def test_copy_tp_takes_body_then_trails(tmp_path):
+    """14.12: на +100% продаём ровно вложенное (тело), остаток — трейлинг 30% от пика."""
+    e, f = mk(tmp_path)
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    e.step(now=103)
+    p = e.books[PK].positions[0]
+    f.px[MINT] = 1.6e-7                            # +60% — трейл до тейка не действует, держим
+    e.step(now=104)
+    f.px[MINT] = 1.1e-7                            # −31% от пика, но тейка ещё не было
+    e.step(now=105)
+    assert e.books[PK].positions
+    f.px[MINT] = 2.05e-7                           # +105% → тело
+    e.step(now=106)
+    assert p["tp_done"] and abs(p["proceeds"] - p["size_sol"]) < 1e-9
+    assert 0.4 < p["units"] / p["units0"] < 0.6
+    f.px[MINT] = 4e-7
+    e.step(now=107)
+    f.px[MINT] = 2.7e-7                            # −32.5% от пика 4e-7
+    e.step(now=108)
+    t = e.books[PK].trades[-1]
+    assert t["reason"] == "trail" and t["pnl_sol"] > 0 and t["peak_pct"] == 300.0
+
+
+def test_copy_mirror_closes_rest_after_body(tmp_path):
+    e, f = mk(tmp_path)
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    e.step(now=103)
+    f.px[MINT] = 2.2e-7
+    e.step(now=104)
+    sell(e, f, 110, 1000)                          # лидер вышел — забираем остаток
+    e.step(now=110)
+    t = e.books[PK].trades[-1]
+    assert t["reason"] == "mirror" and t["pnl_sol"] > 0
+
+
+def test_old_book_gets_tp_body_once(tmp_path):
+    import json
+    d = tmp_path / PK
+    d.mkdir()
+    (d / "copysnipe.json").write_text(json.dumps(dict(cfg=dict(copy=dict(tp_pct=0.0, trail_pct=0.0, sl_pct=25.0)))))
+    e = cs.CopySnipe(tmp_path)
+    e.load_all()
+    c = e.books[PK].cfg["copy"]
+    assert c["tp_pct"] == 100.0 and c["trail_pct"] == 30.0 and c["tp_body"] and c["sl_pct"] == 25.0
+    e.books[PK].save()
+    e.patch_config(PK, {"copy": dict(tp_pct=0)})   # юзер выключил тейк — после рестарта не возвращаем
+    e2 = cs.CopySnipe(tmp_path)
+    e2.load_all()
+    assert e2.books[PK].cfg["copy"]["tp_pct"] == 0

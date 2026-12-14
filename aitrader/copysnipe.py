@@ -40,7 +40,8 @@ B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
 DEFAULTS = dict(
     copy=dict(enabled=False, size_sol=0.2, max_open=8, entry_delay_s=2.0, buy_once_per_token=True,
-              min_mcap_sol=0.0, max_mcap_sol=0.0, exit_mirror=True, sl_pct=30.0, tp_pct=0.0, trail_pct=0.0,
+              min_mcap_sol=0.0, max_mcap_sol=0.0, exit_mirror=True, sl_pct=30.0, tp_pct=100.0, tp_body=True,
+              trail_pct=30.0,
               max_hold_min=240.0, auto_off=True, auto_off_min_trades=10, min_leader_hold_s=60.0,
               skip_odd_curve=True, max_bundle_pct=0.0, max_premium_pct=0.0),
     snipe=dict(enabled=False, size_sol=0.1, max_open=5, entry_delay_s=1.5, sl_pct=35.0, tp_x=2.0, tp_sell_frac=0.5,
@@ -89,6 +90,12 @@ class Book:
                 d = json.loads(f.read_text())
                 for k in ("copy", "snipe"):
                     self.cfg[k].update({kk: v for kk, v in (d.get("cfg", {}).get(k) or {}).items() if kk in DEFAULTS[k]})
+                saved = d.get("cfg", {}).get("copy") or {}
+                if saved and "tp_body" not in saved:  # 14.12: книги до тейка «тело на +100%» — включить его разово
+                    if not saved.get("tp_pct"):
+                        self.cfg["copy"]["tp_pct"] = DEFAULTS["copy"]["tp_pct"]
+                    if not saved.get("trail_pct"):
+                        self.cfg["copy"]["trail_pct"] = DEFAULTS["copy"]["trail_pct"]
                 self.leaders = list(d.get("leaders") or [])
                 self.devs = list(d.get("devs") or [])
                 self.positions = list(d.get("positions") or [])
@@ -534,9 +541,20 @@ class CopySnipe:
                     changed |= self._close(b, p, now, "sl")
                     continue
                 if p["kind"] == "copy":
-                    if c["tp_pct"] and cur >= e * (1 + c["tp_pct"] / 100):
-                        changed |= self._close(b, p, now, "tp")
-                    elif c["trail_pct"] and p["peak_px"] > e and cur <= p["peak_px"] * (1 - c["trail_pct"] / 100):
+                    # 14.12: на +tp_pct забираем тело (вложенное), остаток — на трейлинге от пика и выходе за лидером.
+                    # Без тейка трейлинг работает с входа (как раньше).
+                    if c["tp_pct"] and not p.get("tp_done") and cur >= e * (1 + c["tp_pct"] / 100):
+                        p["tp_done"] = True
+                        b.dirty = True
+                        if c.get("tp_body", True):
+                            need = p["size_sol"] - p["proceeds"]          # сколько ещё вернуть до тела
+                            worth = p["units"] * cur * (1 - FEE - SLIP)
+                            if need > 0 and worth > 0:
+                                changed |= self._sell_part(b, p, min(1.0, need / worth), now, "tp_body")
+                        else:
+                            changed |= self._close(b, p, now, "tp")
+                    elif (c["trail_pct"] and (p.get("tp_done") or not c["tp_pct"]) and p["peak_px"] > e
+                          and cur <= p["peak_px"] * (1 - c["trail_pct"] / 100)):
                         changed |= self._close(b, p, now, "trail")
                 else:
                     if not p["tp_done"] and c["tp_x"] and cur >= e * c["tp_x"]:
