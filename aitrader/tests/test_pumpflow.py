@@ -530,3 +530,26 @@ def test_launch_bundle_same_slot(flow):
     flow.ingest(tx_update([trade_ev(user=USERS[2], is_buy=False, tokens=20 * tok)], slot=210))
     m = flow.metrics(MINT)
     assert m["launch_bundle_max"] == 3 and m["launch_bundle_wallets"] == 3 and m["launch_bundle_pct"] == 3.0
+
+
+def test_ledger_hold_time_and_ladder_exit():
+    """14.12: удержание позиции и выход лесенкой (≥2 продаж) копятся в сводке кошелька."""
+    fl = pf.PumpFlow()
+    mf = pf.MintFlow(MINT, 1000.0)
+    u = USERS[7]
+    fl._ledger(u, mf.add(1000.0, 1, True, 10**9, 10**12, u), 10**9, 1000.0)
+    fl._ledger(u, mf.add(1100.0, 2, False, 10**9, 5 * 10**11, u), 10**9, 1100.0)        # половина
+    fl._ledger(u, mf.add(1400.0, 3, False, 2 * 10**9, 5 * 10**11, u), 2 * 10**9, 1400.0)  # остаток: 400 с
+    fl._ledger(u, mf.add(1500.0, 4, True, 10**9, 10**12, u), 10**9, 1500.0)           # новая позиция
+    fl._ledger(u, mf.add(1510.0, 5, False, 5 * 10**8, 10**12, u), 5 * 10**8, 1510.0)    # 10 с, одной продажей
+    led = fl._wallets[u]
+    assert led[1] == 2 and led[pf.LED_HOLD_N] == 2 and led[pf.LED_HOLD_SUM] == 410
+    assert led[pf.LED_BUCKETS + 3] == 1 and led[pf.LED_BUCKETS + 0] == 1      # 5–30 мин и <30 с
+    assert led[pf.LED_LADDER] == 1 and led[pf.LED_LONG_WINS] == 1 and led[pf.LED_LONG_PNL] == 2 * 10**9
+
+
+def test_ledger_old_rows_extend():
+    fl = pf.PumpFlow()
+    fl._wallets[USERS[8]] = [0, 3, 1, 0, 0.0]                                 # старая сводка (до 14.12)
+    fl._ledger(USERS[8], (10**9, True, 10**9, 90.0, 1), 10**9, 1.0)
+    assert len(fl._wallets[USERS[8]]) == pf.LED_LEN and fl._wallets[USERS[8]][pf.LED_HOLD_N] == 1

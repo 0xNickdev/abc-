@@ -237,3 +237,80 @@ def test_discovery_filters(tmp_path):
     d = cs.top_devs(f, now=now)
     assert [x["address"] for x in d] == ["hitter"]
     assert d[0]["hit"] == 2 and d[0]["rugs"] == 1 and d[0]["launches"] == 3
+
+
+def _led(pnl, closed, wins, last, hold_n=0, buckets=(0, 0, 0, 0, 0), long_pnl=0, long_wins=0, ladder=0):
+    L = 1e9
+    return [pnl * L, closed, wins, 100 * L, last, hold_n, 0, *buckets, long_pnl * L, long_wins, ladder]
+
+
+def test_holders_discovery():
+    f = FakeFlow()
+    now = 1_000_000.0
+    f._wallets = {
+        "holder": _led(20, 40, 25, now, 30, (2, 3, 10, 10, 5), long_pnl=15, long_wins=15, ladder=20),
+        "scalper": _led(30, 40, 30, now, 30, (25, 3, 2, 0, 0), long_pnl=1, long_wins=1, ladder=2),
+        "nodata": [20e9, 40, 25, 100e9, now],
+        "holdloser": _led(5, 40, 20, now, 30, (2, 3, 10, 10, 5), long_pnl=-3, long_wins=8, ladder=20),
+    }
+    h = cs.top_holders(f, now=now)
+    assert [r["address"] for r in h] == ["holder"]
+    assert h[0]["median_hold_s"] == 60 and h[0]["ladder_share"] == round(20 / 30, 3)
+    assert cs.wallet_profile(f._wallets["scalper"])["median_hold_s"] == 0
+
+
+def test_fast_leader_skipped(tmp_path):
+    e, f = mk(tmp_path)
+    f._wallets[LEADER] = _led(20, 40, 25, 0, 30, (25, 3, 2, 0, 0))
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    e.step(now=103)
+    assert not e.books[PK].positions
+    assert any("median hold" in ev["msg"] for ev in e.books[PK].events)
+
+
+def test_auto_off_after_losses_keeps_mirror_exit(tmp_path):
+    e, f = mk(tmp_path, copy=dict(auto_off_min_trades=3, buy_once_per_token=False))
+    for i in range(3):
+        m = f"Mnt{i}" + "1" * 37 + "pump"
+        f.px[m] = 1e-7
+        buy(e, f, 100.0 + 10 * i, mint=m)
+        e.step(now=103 + 10 * i)
+        f.px[m] = 0.5e-7
+        sell(e, f, 105 + 10 * i, 1000, mint=m)
+        e.step(now=105 + 10 * i)
+    src = e.books[PK].source("copy", LEADER)
+    assert src["enabled"] is False and src["auto_off"]["n"] == 3
+    assert LEADER not in f.hook_users or f.hook_users == {DEV}
+    # включили руками — счёт с нуля
+    e.set_source(PK, "leader", LEADER, enabled=True)
+    assert e.books[PK].source("copy", LEADER)["enabled"] is True and "auto_off" not in e.books[PK].source("copy", LEADER)
+
+
+class _MF:
+    odd_curve = True
+
+
+def test_copy_skips_mayhem_and_premium_and_records_feats(tmp_path):
+    e, f = mk(tmp_path, copy=dict(max_premium_pct=20))
+    f.px[MINT] = 1e-7
+    f._m[MINT] = _MF()
+    buy(e, f, 100.0)
+    e.step(now=103)
+    assert not e.books[PK].positions and any("mayhem" in ev["msg"] for ev in e.books[PK].events)
+    f._m.clear()
+    m2 = "Mnt2" + "1" * 36 + "pump"
+    f.px[m2] = 1e-7
+    buy(e, f, 200.0, mint=m2)
+    f.px[m2] = 1.3e-7                              # за задержку цена ушла на +30% от покупки лидера
+    e.step(now=203)
+    assert not e.books[PK].positions and any("above leader" in ev["msg"] for ev in e.books[PK].events)
+    m3 = "Mnt3" + "1" * 36 + "pump"
+    f.px[m3] = 1e-7
+    buy(e, f, 300.0, mint=m3)
+    e.step(now=303)
+    p = e.books[PK].positions[0]
+    assert p["feats"]["premium_pct"] == 0.0 and p["feats"]["odd_curve"] is False
+    sell(e, f, 310, 1000, mint=m3)
+    e.step(now=310)
+    assert e.books[PK].trades[-1]["feats"]["premium_pct"] == 0.0

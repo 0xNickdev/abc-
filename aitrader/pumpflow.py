@@ -61,6 +61,12 @@ LAUNCH_SLOTS = 5         # окно запуска для поиска банд�
 SNIPER_SLOTS = 2        # покупка в слоте создания … +2 слота = снайпер/бандл
 QUEUE_MAX = 20000
 WALLETS_CAP = 400_000
+# поля сводки кошелька после базовых пяти (14.12): удержание и лесенка выхода
+HOLD_EDGES = (30, 60, 300, 1800)   # корзины удержания: <30с, 30с–1м, 1–5м, 5–30м, ≥30м
+LONG_HOLD_S = 60
+LED_HOLD_N, LED_HOLD_SUM, LED_BUCKETS = 5, 6, 7          # 7..11 — пять корзин
+LED_LONG_PNL, LED_LONG_WINS, LED_LADDER = 12, 13, 14
+LED_LEN = 15
 PRO_MIN_CLOSED = 8        # «про»: ≥8 закрытых позиций, ≥55% в плюс, ≥ +2 SOL реализовано
 PRO_MIN_WINRATE = 0.55
 PRO_MIN_PNL_SOL = 2.0
@@ -363,7 +369,7 @@ class MintFlow:
                  "last_ts", "buckets", "recent", "users", "tracked", "dev_buy_sol", "dev_sell_sol",
                  "dev_sells", "dev_tok_in", "dev_tok_out", "dev_first_sell", "dev_last_sell", "dev_rebuy_sol",
                  "dev_rebuys", "dev_rebuy_delay", "bal", "reserve_tok", "pool_px", "cost", "candles", "ticks60", "peak_px",
-                 "create_wall", "launch_px", "launch_max10", "rpnl", "slot_buyers", "snipers", "sniper_sol", "price_sol", "real_sol", "complete", "venue", "shocks", "odd_curve")
+                 "create_wall", "launch_px", "launch_max10", "rpnl", "open_ts", "nsell", "slot_buyers", "snipers", "sniper_sol", "price_sol", "real_sol", "complete", "venue", "shocks", "odd_curve")
 
     def __init__(self, mint: str, now: float):
         self.mint = mint
@@ -389,6 +395,8 @@ class MintFlow:
         self.pool_px: dict[str, tuple] = {}         # пул → (цена SOL, резерв SOL, резерв токенов, ts)
         self.cost: dict[str, int] = {}              # кошелёк → потраченные лампорты на текущие токены (средняя цена)
         self.rpnl: dict[str, int] = {}              # кошелёк → реализованный PnL по этому токену, лампорты
+        self.open_ts: dict[str, float] = {}         # кошелёк → время первой покупки текущей позиции (удержание)
+        self.nsell: dict[str, int] = {}             # кошелёк → продаж в текущей позиции (лесенка выхода)
         self.slot_buyers: dict[int, set] = {}      # слот запуска → покупатели (бандлы Jito: много кошельков в одном слоте)
         self.candles: collections.deque = collections.deque(maxlen=CANDLES_MAX)   # [t0, open, high, low, close, max_drop_60s]
         self.ticks60: collections.deque = collections.deque()             # (ts, цена) за последние 60 с
@@ -426,21 +434,32 @@ class MintFlow:
             held = self.bal.get(user, 0)
             if is_buy:
                 self.cost[user] = self.cost.get(user, 0) + lamports
+                if held <= 0:
+                    self.open_ts[user] = now
+                    self.nsell[user] = 0
             elif held > 0 and tokens > held * 1.02:
                 # продаёт больше, чем мы видели купленным: токены пришли мимо потока (другой пул,
                 # Raydium, маршрут Jupiter, перевод) — себестоимость неизвестна, позицию не считаем
                 # (16.10: арбитражные боты давали фальшивые −50 SOL)
                 self.cost[user] = 0
                 self.rpnl[user] = 0
+                self.open_ts.pop(user, None)
+                self.nsell.pop(user, None)
             elif held > 0:                          # продажа уменьшает себестоимость пропорционально
                 c0 = self.cost.get(user, 0)
                 self.cost[user] = int(c0 * max(0, held - tokens) / held)
                 pnl = lamports - (c0 - self.cost[user])
                 self.rpnl[user] = self.rpnl.get(user, 0) + pnl
                 closed = held - tokens <= held * 0.02
-                realized = (pnl, closed, self.rpnl[user])
+                ns = self.nsell.get(user, 0) + 1
+                self.nsell[user] = ns
+                t_open = self.open_ts.get(user)
+                hold = (now - t_open) if (closed and t_open) else None
+                realized = (pnl, closed, self.rpnl[user], hold, ns)
                 if closed:
                     self.rpnl[user] = 0                 # следующий заход в этот токен — новая позиция
+                    self.open_ts.pop(user, None)
+                    self.nsell.pop(user, None)
             self.bal[user] = held + (tokens if is_buy else -tokens)
         if self.creator and user == self.creator:
             if is_buy:
@@ -734,10 +753,14 @@ class PumpFlow:
 
     # ── про-трейдеры: реальная прибыль каждого кошелька по нашему потоку ──
     def _ledger(self, user: str, realized, lamports: int, now: float):
-        """Сводка по кошельку: [реализовано лампорт, закрыто позиций, из них в плюс, оборот, последняя]."""
+        """Сводка по кошельку: [реализовано лампорт, закрыто позиций, из них в плюс, оборот, последняя]
+        + с 14.12 по закрытым позициям с известным входом (LED_* индексы): сумма удержания, корзины
+        удержания (<30с, <1м, <5м, <30м, дольше), PnL и плюсовые среди держащих ≥1 мин, закрытые
+        лесенкой (≥2 продаж)."""
         if realized is None:
             return
-        pnl, closed, pos_total = realized
+        pnl, closed, pos_total = realized[:3]
+        hold, nsell = (realized[3], realized[4]) if len(realized) >= 5 else (None, 0)
         led = self._wallets.get(user)
         if led is None:
             if len(self._wallets) >= WALLETS_CAP:
@@ -749,6 +772,17 @@ class PumpFlow:
         if closed:
             led[1] += 1
             led[2] += 1 if pos_total > 0 else 0
+            if hold is not None:
+                if len(led) < LED_LEN:
+                    led.extend([0] * (LED_LEN - len(led)))
+                led[LED_HOLD_N] += 1
+                led[LED_HOLD_SUM] += int(hold)
+                led[LED_BUCKETS + sum(1 for edge in HOLD_EDGES if hold >= edge)] += 1
+                if hold >= LONG_HOLD_S:
+                    led[LED_LONG_PNL] += pos_total
+                    led[LED_LONG_WINS] += 1 if pos_total > 0 else 0
+                if nsell >= 2:
+                    led[LED_LADDER] += 1
 
     def is_pro(self, user: str) -> bool:
         led = self._wallets.get(user)

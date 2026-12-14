@@ -713,6 +713,7 @@ h3{font-family:var(--disp);font-weight:400}
 
     <div class="cs-box">
       <div class="cs-hd"><h3>Discover</h3><small>PnL seen by our stream since it started tracking; pump.fun + PumpSwap only <button class="cs-ib" id="csDiscRe" title="Refresh" aria-label="Refresh"><svg class="i" viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.5M13 2.5V5h-2.5"/></svg></button></small></div>
+      <div class="cs-tw" style="border-bottom:1px solid var(--csl)"><table class="cs-t"><thead><tr><th>Holders: hold 1 min+, exit in steps</th><th class="r">PnL 1m+</th><th class="r">Win 1m+</th><th class="r">Median hold</th><th class="r">Steps</th><th class="r hm">Positions</th><th class="r hm">Last</th><th class="r"></th></tr></thead><tbody id="csDiscH"></tbody></table><div id="csDiscHE" class="cs-empty">Loading</div></div>
       <div class="cs-two" style="gap:0">
         <div class="cs-tw"><table class="cs-t"><thead><tr><th>Top traders</th><th class="r">PnL</th><th class="r">Closed</th><th class="r">Win</th><th class="r hm">Last</th><th class="r"></th></tr></thead><tbody id="csDiscT"></tbody></table><div id="csDiscTE" class="cs-empty">Loading</div></div>
         <div class="cs-tw" style="border-left:1px solid var(--csl)"><table class="cs-t"><thead><tr><th>Top devs</th><th class="r">Launches</th><th class="r">Hits</th><th class="r hm">Rugs</th><th class="r">Best</th><th class="r"></th></tr></thead><tbody id="csDiscD"></tbody></table><div id="csDiscDE" class="cs-empty">Loading</div></div>
@@ -2005,6 +2006,13 @@ function renderCS() {
 function renderDisc() {
   const x = CS.disc; if (!x) return;
   const mine = new Set([...(CS.d ? CS.d.leaders : []), ...(CS.d ? CS.d.devs : [])].map(s => s.address));
+  const hold = x.holders || [];
+  const holdTxt = s => s >= 1800 ? '30m+' : s >= 300 ? '5–30m' : s >= 60 ? '1–5m' : s >= 30 ? '30s–1m' : '<30s';
+  csRows($('csDiscH'), hold.slice(0, 50).map(r => [r.address, `<td><span class="csn">${esc(csShort(r.address))}</span>${csCp(r.address)}${csGmA(r.address)}</td>
+    <td class="r ${csSign(r.long_pnl_sol)}">${csSol(r.long_pnl_sol, 1)}</td><td class="r">${Math.round((r.long_winrate || 0) * 100)}%</td><td class="r">${holdTxt(r.median_hold_s)}</td>
+    <td class="r">${Math.round(r.ladder_share * 100)}%</td><td class="r hm">${r.hold_n}</td><td class="r hm">${csAgo(r.last_ts)}</td>
+    <td class="r">${mine.has(r.address) ? '<span class="muted">added</span>' : `<button class="cs-btn" data-add="leader" data-a="${esc(r.address)}">+ Copy</button>`}</td>`]));
+  $('csDiscHE').hidden = hold.length > 0; $('csDiscHE').textContent = 'Collecting hold times since 14 Dec: a wallet needs 10+ positions with a known entry';
   csRows($('csDiscT'), x.traders.slice(0, 50).map(r => [r.address, `<td><span class="csn">${esc(csShort(r.address))}</span>${csCp(r.address)}${csGmA(r.address)}</td>
     <td class="r ${csSign(r.pnl_sol)}">${csSol(r.pnl_sol, 1)}</td><td class="r">${r.closed}</td><td class="r">${Math.round(r.winrate * 100)}%</td><td class="r hm">${csAgo(r.last_ts)}</td>
     <td class="r">${mine.has(r.address) ? '<span class="muted">added</span>' : `<button class="cs-btn" data-add="leader" data-a="${esc(r.address)}">+ Copy</button>`}</td>`]));

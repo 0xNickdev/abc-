@@ -24,6 +24,9 @@ import statistics
 import threading
 import time
 
+from pumpflow import HOLD_EDGES, LED_BUCKETS, LED_HOLD_N, LED_HOLD_SUM, LED_LADDER, LED_LEN, LED_LONG_PNL, \
+    LED_LONG_WINS
+
 FEE = 0.01               # комиссия площадки + приоритет, доля на сторону
 SLIP = 0.02              # проскальзывание, доля на сторону
 TICK_S = 0.5
@@ -38,7 +41,8 @@ B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 DEFAULTS = dict(
     copy=dict(enabled=False, size_sol=0.2, max_open=8, entry_delay_s=2.0, buy_once_per_token=True,
               min_mcap_sol=0.0, max_mcap_sol=0.0, exit_mirror=True, sl_pct=30.0, tp_pct=0.0, trail_pct=0.0,
-              max_hold_min=240.0),
+              max_hold_min=240.0, auto_off=True, auto_off_min_trades=10, min_leader_hold_s=60.0,
+              skip_odd_curve=True, max_bundle_pct=0.0, max_premium_pct=0.0),
     snipe=dict(enabled=False, size_sol=0.1, max_open=5, entry_delay_s=1.5, sl_pct=35.0, tp_x=2.0, tp_sell_frac=0.5,
                trail_pct=30.0, exit_on_dev_sell=True, max_hold_min=30.0, max_per_dev_per_hour=3),
 )
@@ -48,6 +52,8 @@ RANGES = {
     "min_mcap_sol": (0.0, 1e6, float), "max_mcap_sol": (0.0, 1e6, float), "sl_pct": (0.0, 95.0, float),
     "tp_pct": (0.0, 10000.0, float), "trail_pct": (0.0, 95.0, float), "max_hold_min": (1.0, 10080.0, float),
     "tp_x": (1.05, 100.0, float), "tp_sell_frac": (0.05, 1.0, float), "max_per_dev_per_hour": (1, 100, int),
+    "auto_off_min_trades": (3, 1000, int), "max_bundle_pct": (0.0, 100.0, float),
+    "max_premium_pct": (0.0, 1000.0, float), "min_leader_hold_s": (0.0, 86400.0, float),
 }
 
 
@@ -152,6 +158,7 @@ class CopySnipe:
         self._thread = None
         self._disc: dict = {}
         self.stats = dict(events=0, last_event_ts=0.0, ticks=0, errors=0, error="")
+        self._hooks_dirty = False
 
     # ── запуск / хуки ──
     def start(self, flow, users_dir=None):
@@ -202,6 +209,7 @@ class CopySnipe:
         with self.lock:
             for b in self.books.values():
                 users.update(s["address"] for s in b.leaders if s.get("enabled", True))
+                users.update(p["src"] for p in b.positions)      # открытые позиции — ждём выход лидера/дева
                 d = {s["address"] for s in b.devs if s.get("enabled", True)}
                 devs |= d
             users |= devs                          # продажи дева идут через trade_hook
@@ -262,6 +270,9 @@ class CopySnipe:
             self.stats["ticks"] += 1
         if changed:
             self.rebuild_keep()
+        if changed or self._hooks_dirty:           # закрытия/автоотключения меняют набор слушаемых адресов
+            self._hooks_dirty = False
+            self.rebuild_hooks()
 
     # ── сигналы ──
     def _open_count(self, b: Book, kind: str) -> int:
@@ -286,11 +297,11 @@ class CopySnipe:
             sym = self._sym(mint)
             # ── копи: лидер ──
             src = b.source("copy", user)
-            if src and src.get("enabled", True):
+            if src:                                # выключенный источник: не входим, но выходы зеркалим
                 c = b.cfg["copy"]
                 name = src.get("name") or user[:6]
                 if is_buy:
-                    if not c["enabled"]:
+                    if not c["enabled"] or not src.get("enabled", True):
                         pass
                     elif c["buy_once_per_token"] and f"{user}:{mint}" in b.bought:
                         b.log(ts, "skip: already bought", "copy", name, mint, sym)
@@ -299,6 +310,8 @@ class CopySnipe:
                         b.log(ts, "skip: position already open", "copy", name, mint, sym)
                     elif self._open_count(b, "copy") >= int(c["max_open"]):
                         b.log(ts, "skip: max_open", "copy", name, mint, sym)
+                    elif c.get("min_leader_hold_s") and self._fast_leader(user, float(c["min_leader_hold_s"])):
+                        b.log(ts, f"skip: leader median hold < {c['min_leader_hold_s']:g}s", "copy", name, mint, sym)
                     else:
                         mc = px * PUMP_SUPPLY
                         if c["min_mcap_sol"] and mc < c["min_mcap_sol"]:
@@ -308,7 +321,7 @@ class CopySnipe:
                         else:
                             size = float(src.get("size_sol") or c["size_sol"])
                             self.pending.append(dict(pk=b.pk, kind="copy", src=user, src_name=name, mint=mint,
-                                                     symbol=sym, size_sol=size, sig_ts=ts,
+                                                     symbol=sym, size_sol=size, sig_ts=ts, sig_px=px,
                                                      fill_at=ts + float(c["entry_delay_s"])))
                             if c["buy_once_per_token"]:
                                 b.bought[f"{user}:{mint}"] = ts
@@ -382,11 +395,20 @@ class CopySnipe:
             if px is None:
                 b.log(now, "skip: no price in stream at fill time", q["kind"], q["src_name"], q["mint"], sym)
                 continue
+            feats = None
+            if q["kind"] == "copy":
+                feats = self._entry_feats(q["mint"], px, q.get("sig_px"))
+                why = self._copy_block(b.cfg["copy"], feats)
+                if why:
+                    b.log(now, f"skip: {why}", "copy", q["src_name"], q["mint"], sym)
+                    continue
             entry = px * (1 + FEE + SLIP)
             units = q["size_sol"] / entry
             p = dict(id=b.next_id, kind=q["kind"], src=q["src"], src_name=q["src_name"], mint=q["mint"], symbol=sym,
                      size_sol=q["size_sol"], ts_open=now, sig_ts=q["sig_ts"], raw_entry=px, entry_px=entry,
                      units0=units, units=units, proceeds=0.0, peak_px=px, last_px=px, tp_done=False, paper=True)
+            if feats:
+                p["feats"] = feats
             b.next_id += 1
             b.positions.append(p)
             b.dirty = True
@@ -424,11 +446,71 @@ class CopySnipe:
                    pnl_sol=round(pnl, 6), pnl_pct=round(100 * pnl / p["size_sol"], 2) if p["size_sol"] else 0.0,
                    peak_pct=round(100 * (p["peak_px"] / p["raw_entry"] - 1), 2) if p["raw_entry"] else 0.0,
                    reason=reason, hold_s=round(ts - p["ts_open"], 1), paper=True)
+        if p.get("feats"):
+            rec["feats"] = p["feats"]
         b.append_trade(rec)
         b.dirty = True
+        self._auto_off(b, p["kind"], p["src"], ts)
         b.log(ts, f"closed ({reason}) {rec['pnl_pct']:+.1f}% / {pnl:+.4f} SOL", p["kind"], p["src_name"], p["mint"],
               p["symbol"])
         return True
+
+    FEAT_KEYS = ("age_s", "mcap_sol", "curve_sol", "holders_obs", "snipers", "sniper_supply_pct", "dev_supply_pct",
+                 "dev_sells", "top10_supply_pct", "top1_supply_pct", "dump_top10_pct", "launch_bundle_pct",
+                 "launch_bundle_wallets", "wash_share_5m", "top3_trader_share_5m", "crash_1m_max_pct",
+                 "dd_from_high_pct", "dev_prev_tokens", "dev_prev_rugs", "pro_in", "venue")
+
+    def _entry_feats(self, mint: str, px: float, sig_px: float | None) -> dict:
+        """Срез токена в момент нашего входа: для фильтров и для разбора, какие входы рагаются (14.12)."""
+        out: dict = {}
+        try:
+            snap = self.flow.entry_snapshot(mint) if self.flow is not None else None
+        except Exception:
+            snap = None
+        if snap:
+            out = {k: snap.get(k) for k in self.FEAT_KEYS}
+            m1 = snap.get("1m") or {}
+            out.update(b1m=m1.get("b"), s1m=m1.get("s"), net1m=m1.get("net"))
+        mf = (getattr(self.flow, "_m", {}) or {}).get(mint)
+        out["odd_curve"] = bool(getattr(mf, "odd_curve", False))
+        out["premium_pct"] = round(100 * (px / sig_px - 1), 2) if sig_px else None
+        return out
+
+    @staticmethod
+    def _copy_block(c: dict, f: dict) -> str | None:
+        if c.get("skip_odd_curve", True) and f.get("odd_curve"):
+            return "mayhem / non-standard curve"
+        if c.get("max_bundle_pct") and (f.get("launch_bundle_pct") or 0) > c["max_bundle_pct"]:
+            return f"launch bundle holds {f['launch_bundle_pct']:.1f}% > {c['max_bundle_pct']:g}%"
+        if c.get("max_premium_pct") and (f.get("premium_pct") or 0) > c["max_premium_pct"]:
+            return f"price ran {f['premium_pct']:+.1f}% above leader's buy"
+        return None
+
+    def _fast_leader(self, user: str, min_hold_s: float) -> bool:
+        """Лидер, который по потоку держит медианно меньше min_hold_s (нужно ≥10 закрытых с известным
+        входом). Таких копировать бессмысленно: мы заходим через entry_delay, он уже выходит."""
+        prof = wallet_profile((getattr(self.flow, "_wallets", {}) or {}).get(user))
+        return bool(prof and prof["hold_n"] >= 10 and prof["median_hold_s"] < min_hold_s)
+
+    def _auto_off(self, b: Book, kind: str, addr: str, ts: float):
+        """Источник с ≥N закрытыми сделками копии и суммарным минусом — выключаем (ручное включение
+        обнуляет счёт: считаем только сделки после последнего включения)."""
+        c = b.cfg.get(kind) or {}
+        if kind != "copy" or not c.get("auto_off"):
+            return
+        src = b.source(kind, addr)
+        if not src or not src.get("enabled", True):
+            return
+        since = float(src.get("enabled_ts") or 0)
+        ts_ = [t for t in b.trades if t["kind"] == kind and t["source"] == addr and t["ts_close"] >= since]
+        if len(ts_) >= int(c.get("auto_off_min_trades") or 10):
+            pnl = sum(t["pnl_sol"] for t in ts_)
+            if pnl < 0:
+                src["enabled"] = False
+                src["auto_off"] = dict(ts=round(ts), n=len(ts_), pnl_sol=round(pnl, 4))
+                b.dirty = True
+                b.log(ts, f"auto-off: {len(ts_)} trades, {pnl:+.3f} SOL", kind, src.get("name") or addr[:6])
+                self._hooks_dirty = True
 
     def _check_exits(self, now) -> bool:
         changed = False
@@ -535,6 +617,9 @@ class CopySnipe:
                 if name is not None:
                     s["name"] = str(name).strip()[:32]
                 if enabled is not None:
+                    if bool(enabled) and not s.get("enabled", True):
+                        s["enabled_ts"] = round(time.time())    # автоотключение считает только сделки после
+                        s.pop("auto_off", None)
                     s["enabled"] = bool(enabled)
                 if size_sol is not None:
                     s["size_sol"] = size_sol or None
@@ -592,7 +677,8 @@ class CopySnipe:
         now = time.time() if now is None else now
         if self._disc and now - self._disc.get("ts", 0) < DISCOVER_TTL:
             return self._disc
-        self._disc = dict(ts=now, traders=top_traders(self.flow, now=now), devs=top_devs(self.flow, now=now))
+        self._disc = dict(ts=now, traders=top_traders(self.flow, now=now), holders=top_holders(self.flow, now=now),
+                          devs=top_devs(self.flow, now=now))
         return self._disc
 
 
@@ -603,6 +689,46 @@ def _items(d):
         except RuntimeError:
             continue
     return []
+
+
+def wallet_profile(l) -> dict | None:
+    """Удержание и лесенка выхода по сводке кошелька потока (поля с 14.12). None — данных нет."""
+    if not isinstance(l, list) or len(l) < LED_LEN or not l[LED_HOLD_N]:
+        return None
+    n = l[LED_HOLD_N]
+    bk = l[LED_BUCKETS:LED_BUCKETS + len(HOLD_EDGES) + 1]
+    edges = (0,) + HOLD_EDGES
+    acc, med = 0, edges[-1]
+    for i, c in enumerate(bk):                      # медиана — нижняя граница корзины, где набралась половина
+        acc += c
+        if acc * 2 >= n:
+            med = edges[i]
+            break
+    long_n = sum(bk[2:])
+    return dict(hold_n=n, avg_hold_s=round(l[LED_HOLD_SUM] / n), median_hold_s=med,
+                share_long=round(long_n / n, 3), long_n=long_n, long_pnl_sol=round(l[LED_LONG_PNL] / 1e9, 2),
+                long_winrate=round(l[LED_LONG_WINS] / long_n, 3) if long_n else None,
+                ladder_share=round(l[LED_LADDER] / n, 3),
+                buckets=dict(zip(("lt30s", "30s_1m", "1_5m", "5_30m", "ge30m"), bk)))
+
+
+def top_holders(flow, n: int = 100, now: float | None = None) -> list:
+    """Кошельки, которых есть смысл копировать с задержкой: держат (медиана ≥1 мин), выходят лесенкой,
+    в плюсе именно на позициях ≥1 мин. Нужны ≥10 позиций с известным входом (копится с 14.12)."""
+    now = time.time() if now is None else now
+    out = []
+    for addr, l in _items(getattr(flow, "_wallets", {}) or {}):
+        prof = wallet_profile(l)
+        if not prof or prof["hold_n"] < 10 or now - l[4] > 3 * 86400 or l[1] > 5000:
+            continue
+        if prof["median_hold_s"] < 60 or prof["long_n"] < 8 or prof["long_pnl_sol"] < 2:
+            continue
+        if (prof["long_winrate"] or 0) < 0.45:
+            continue
+        out.append(dict(address=addr, pnl_sol=round(l[0] / 1e9, 2), closed=l[1], winrate=round(l[2] / l[1], 3),
+                        volume_sol=round(l[3] / 1e9, 1), last_ts=round(l[4]), **prof))
+    out.sort(key=lambda r: (-r["long_pnl_sol"] * (0.5 + r["ladder_share"])))
+    return out[:n]
 
 
 def top_traders(flow, n: int = 100, now: float | None = None) -> list:
@@ -620,8 +746,11 @@ def top_traders(flow, n: int = 100, now: float | None = None) -> list:
         wr = wins / closed
         if wr < 0.55:
             continue
+        prof = wallet_profile(l) or {}
         out.append(dict(address=addr, pnl_sol=round(pnl / 1e9, 2), closed=closed, winrate=round(wr, 3),
-                        avg_pnl_sol=round(pnl / 1e9 / closed, 3), volume_sol=round(vol / 1e9, 1), last_ts=round(last)))
+                        avg_pnl_sol=round(pnl / 1e9 / closed, 3), volume_sol=round(vol / 1e9, 1), last_ts=round(last),
+                        median_hold_s=prof.get("median_hold_s"), ladder_share=prof.get("ladder_share"),
+                        hold_n=prof.get("hold_n", 0)))
     out.sort(key=lambda r: -r["pnl_sol"])
     return out[:n]
 
