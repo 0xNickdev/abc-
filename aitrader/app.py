@@ -4878,7 +4878,12 @@ class CsCloseIn(BaseModel):
 def api_cs(x_wallet: str | None = WalletHeader):
     """Copy & Snipe: настройки, открытые/закрытые бумажные сделки, статистика источников, журнал."""
     sess = get_session(x_wallet)
-    return copysnipe.ENGINE.snapshot(sess.pubkey)
+    snap = copysnipe.ENGINE.snapshot(sess.pubkey)
+    try:
+        snap["sol_usd"] = pumpcurve.sol_usd() or _SOL_USD_FALLBACK
+    except Exception:
+        snap["sol_usd"] = _SOL_USD_FALLBACK
+    return snap
 
 @app.get("/api/cs/discover")
 def api_cs_discover(x_wallet: str | None = WalletHeader):

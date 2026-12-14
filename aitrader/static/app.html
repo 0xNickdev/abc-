@@ -689,7 +689,7 @@ h3{font-family:var(--disp);font-weight:400}
 
     <div class="cs-box">
       <div class="cs-hd"><h3>Open positions</h3><small id="csPend"></small></div>
-      <div class="cs-tw"><table class="cs-t"><thead><tr><th>Kind</th><th>Source</th><th>Token</th><th class="r">Size</th><th class="r hm">Entry</th><th class="r">Now</th><th class="r hm">Peak</th><th class="r">PnL</th><th class="r hm">Age</th><th class="r"></th></tr></thead>
+      <div class="cs-tw"><table class="cs-t"><thead><tr><th>Kind</th><th>Source</th><th>Token</th><th class="r">Size</th><th class="r hm" title="Market cap at entry">Entry MC</th><th class="r">Now</th><th class="r hm">Peak</th><th class="r">PnL</th><th class="r hm">Age</th><th class="r"></th></tr></thead>
         <tbody id="csOpen"></tbody></table></div>
       <div id="csOpenEmpty"><div class="cs-sk"></div><div class="cs-sk" style="width:60%"></div></div>
     </div>
@@ -1937,7 +1937,9 @@ function csAgo(ts) { return ts ? csAge(Date.now() / 1000 - ts) : '-'; }
 const csGmT = m => `<a class="cs-ib" href="https://gmgn.ai/sol/token/${esc(m)}" target="_blank" rel="noopener" title="Open on GMGN" aria-label="Open on GMGN">${CS_IC.ext}</a>`;
 const csGmA = a => `<a class="cs-ib" href="https://gmgn.ai/sol/address/${esc(a)}" target="_blank" rel="noopener" title="Open on GMGN" aria-label="Open on GMGN">${CS_IC.ext}</a>`;
 const csCp = a => `<button class="cs-ib" data-copy="${esc(a)}" title="Copy address" aria-label="Copy address">${CS_IC.copy}</button>`;
-function csPx(p) { return p == null ? '-' : p.toExponential(2); }
+let csSolUsd = 150;
+// pump.fun: 1B supply, so market cap in USD = price (SOL/token) x 1e9 x SOL/USD
+function csPx(p) { if (p == null) return '-'; const m = p * 1e9 * csSolUsd; return m >= 1e6 ? '$' + (m / 1e6).toFixed(2) + 'M' : '$' + (m / 1e3).toFixed(1) + 'k'; }
 function csSpark(trades) {
   const t = trades.slice().reverse(); if (t.length < 2) return '<svg viewBox="0 0 120 28"><path d="M0 14H120" stroke="var(--dim)" stroke-dasharray="2 3" fill="none"/></svg>';
   let c = 0; const ys = [0].concat(t.map(x => (c += x.pnl_sol)));
@@ -2013,7 +2015,7 @@ function renderDisc() {
   $('csDiscDE').hidden = x.devs.length > 0; $('csDiscDE').textContent = 'No dev with 3+ launches in 30 days yet';
 }
 async function loadCS() {
-  try { CS.d = await api('/api/cs'); renderCS(); } catch (e) { /* сеть — следующий тик */ }
+  try { CS.d = await api('/api/cs'); if (CS.d && CS.d.sol_usd) csSolUsd = CS.d.sol_usd; renderCS(); } catch (e) { /* сеть — следующий тик */ }
   if (Date.now() - CS.discAt > 300000) loadDisc();
 }
 async function loadDisc(force) {
