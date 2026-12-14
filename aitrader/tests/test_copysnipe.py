@@ -239,9 +239,11 @@ def test_discovery_filters(tmp_path):
     assert d[0]["hit"] == 2 and d[0]["rugs"] == 1 and d[0]["launches"] == 3
 
 
-def _led(pnl, closed, wins, last, hold_n=0, buckets=(0, 0, 0, 0, 0), long_pnl=0, long_wins=0, ladder=0):
+def _led(pnl, closed, wins, last, hold_n=0, buckets=(0, 0, 0, 0, 0), long_pnl=0, long_wins=0, ladder=0,
+         snipe=0, own=0, first=0):
     L = 1e9
-    return [pnl * L, closed, wins, 100 * L, last, hold_n, 0, *buckets, long_pnl * L, long_wins, ladder]
+    return [pnl * L, closed, wins, 100 * L, last, hold_n, 0, *buckets, long_pnl * L, long_wins, ladder,
+            snipe, own, first]
 
 
 def test_holders_discovery():
@@ -251,6 +253,10 @@ def test_holders_discovery():
         "holder": _led(20, 40, 25, now, 30, (2, 3, 10, 10, 5), long_pnl=15, long_wins=15, ladder=20),
         "scalper": _led(30, 40, 30, now, 30, (25, 3, 2, 0, 0), long_pnl=1, long_wins=1, ladder=2),
         "nodata": [20e9, 40, 25, 100e9, now],
+        "sniper": _led(20, 40, 25, now, 30, (2, 3, 10, 10, 5), long_pnl=15, long_wins=15, ladder=20, snipe=15),
+        "ownrunner": _led(20, 40, 25, now, 30, (2, 3, 10, 10, 5), long_pnl=15, long_wins=15, ladder=20, own=5),
+        "spammer": _led(20, 40, 25, now, 40, (2, 3, 15, 15, 5), long_pnl=15, long_wins=15, ladder=20,
+                        first=now - 0.5 * 86400),
         "holdloser": _led(5, 40, 20, now, 30, (2, 3, 10, 10, 5), long_pnl=-3, long_wins=8, ladder=20),
     }
     h = cs.top_holders(f, now=now)

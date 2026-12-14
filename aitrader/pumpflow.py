@@ -66,7 +66,8 @@ HOLD_EDGES = (30, 60, 300, 1800)   # корзины удержания: <30с, 3
 LONG_HOLD_S = 60
 LED_HOLD_N, LED_HOLD_SUM, LED_BUCKETS = 5, 6, 7          # 7..11 — пять корзин
 LED_LONG_PNL, LED_LONG_WINS, LED_LADDER = 12, 13, 14
-LED_LEN = 15
+LED_SNIPE, LED_OWN, LED_FIRST_TS = 15, 16, 17          # позиции-снайпы, на своих токенах, начало учёта
+LED_LEN = 18
 PRO_MIN_CLOSED = 8        # «про»: ≥8 закрытых позиций, ≥55% в плюс, ≥ +2 SOL реализовано
 PRO_MIN_WINRATE = 0.55
 PRO_MIN_PNL_SOL = 2.0
@@ -455,7 +456,8 @@ class MintFlow:
                 self.nsell[user] = ns
                 t_open = self.open_ts.get(user)
                 hold = (now - t_open) if (closed and t_open) else None
-                realized = (pnl, closed, self.rpnl[user], hold, ns)
+                realized = (pnl, closed, self.rpnl[user], hold, ns,
+                            user in self.snipers, bool(self.creator) and user == self.creator)
                 if closed:
                     self.rpnl[user] = 0                 # следующий заход в этот токен — новая позиция
                     self.open_ts.pop(user, None)
@@ -761,6 +763,7 @@ class PumpFlow:
             return
         pnl, closed, pos_total = realized[:3]
         hold, nsell = (realized[3], realized[4]) if len(realized) >= 5 else (None, 0)
+        snipe, own = (realized[5], realized[6]) if len(realized) >= 7 else (False, False)
         led = self._wallets.get(user)
         if led is None:
             if len(self._wallets) >= WALLETS_CAP:
@@ -775,6 +778,10 @@ class PumpFlow:
             if hold is not None:
                 if len(led) < LED_LEN:
                     led.extend([0] * (LED_LEN - len(led)))
+                if not led[LED_FIRST_TS]:
+                    led[LED_FIRST_TS] = int(now)
+                led[LED_SNIPE] += 1 if snipe else 0
+                led[LED_OWN] += 1 if own else 0
                 led[LED_HOLD_N] += 1
                 led[LED_HOLD_SUM] += int(hold)
                 led[LED_BUCKETS + sum(1 for edge in HOLD_EDGES if hold >= edge)] += 1

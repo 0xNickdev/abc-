@@ -24,8 +24,8 @@ import statistics
 import threading
 import time
 
-from pumpflow import HOLD_EDGES, LED_BUCKETS, LED_HOLD_N, LED_HOLD_SUM, LED_LADDER, LED_LEN, LED_LONG_PNL, \
-    LED_LONG_WINS
+from pumpflow import HOLD_EDGES, LED_BUCKETS, LED_FIRST_TS, LED_HOLD_N, LED_HOLD_SUM, LED_LADDER, LED_LEN, \
+    LED_LONG_PNL, LED_LONG_WINS, LED_OWN, LED_SNIPE
 
 FEE = 0.01               # комиссия площадки + приоритет, доля на сторону
 SLIP = 0.02              # проскальзывание, доля на сторону
@@ -691,10 +691,11 @@ def _items(d):
     return []
 
 
-def wallet_profile(l) -> dict | None:
+def wallet_profile(l, now: float | None = None) -> dict | None:
     """Удержание и лесенка выхода по сводке кошелька потока (поля с 14.12). None — данных нет."""
     if not isinstance(l, list) or len(l) < LED_LEN or not l[LED_HOLD_N]:
         return None
+    now = time.time() if now is None else now
     n = l[LED_HOLD_N]
     bk = l[LED_BUCKETS:LED_BUCKETS + len(HOLD_EDGES) + 1]
     edges = (0,) + HOLD_EDGES
@@ -709,6 +710,8 @@ def wallet_profile(l) -> dict | None:
                 share_long=round(long_n / n, 3), long_n=long_n, long_pnl_sol=round(l[LED_LONG_PNL] / 1e9, 2),
                 long_winrate=round(l[LED_LONG_WINS] / long_n, 3) if long_n else None,
                 ladder_share=round(l[LED_LADDER] / n, 3),
+                snipe_share=round(l[LED_SNIPE] / n, 3), own_share=round(l[LED_OWN] / n, 3),
+                per_day=round(n / max(1.0, (now - l[LED_FIRST_TS]) / 86400), 1) if l[LED_FIRST_TS] else None,
                 buckets=dict(zip(("lt30s", "30s_1m", "1_5m", "5_30m", "ge30m"), bk)))
 
 
@@ -718,12 +721,15 @@ def top_holders(flow, n: int = 100, now: float | None = None) -> list:
     now = time.time() if now is None else now
     out = []
     for addr, l in _items(getattr(flow, "_wallets", {}) or {}):
-        prof = wallet_profile(l)
+        prof = wallet_profile(l, now)
         if not prof or prof["hold_n"] < 10 or now - l[4] > 3 * 86400 or l[1] > 5000:
             continue
         if prof["median_hold_s"] < 60 or prof["long_n"] < 8 or prof["long_pnl_sol"] < 2:
             continue
         if (prof["long_winrate"] or 0) < 0.45:
+            continue
+        # как у Hood Hunt: не снайпер (≤30% позиций), не торгует своими токенами (≤5%), ≤30 позиций в день
+        if prof["snipe_share"] > 0.3 or prof["own_share"] > 0.05 or (prof["per_day"] or 0) > 30:
             continue
         out.append(dict(address=addr, pnl_sol=round(l[0] / 1e9, 2), closed=l[1], winrate=round(l[2] / l[1], 3),
                         volume_sol=round(l[3] / 1e9, 1), last_ts=round(l[4]), **prof))
