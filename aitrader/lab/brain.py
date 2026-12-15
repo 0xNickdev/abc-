@@ -99,6 +99,7 @@ class Data:
         self.dn = {lv: z[f"dn{lv}"] for lv in DN}
         self.at = {s: z[f"at{s}"] for s in AT}
         self.fi = {k: i for i, k in enumerate(self.feats)}
+        self._derive()
         # битые: ложный тик (hi > BAD_HI) или сборщик сам пометил (поток и Dex не сходятся, скачок вне физики)
         self.ok = (z["hi"] <= BAD_HI) & (z["suspect"] == 0)
         # цена застыла (нет сделок > STALE_S до конца окна): плюс по застывшей цене не верим — как 0, минус оставляем
@@ -106,6 +107,29 @@ class Data:
         self.atmax = np.nanmax(np.vstack([self.at[s] for s in AT]), axis=0)
         self.atmax = np.where(np.isnan(self.atmax), -1.0, self.atmax)
         self._exit = {}
+
+    def _derive(self):
+        """Производные признаки (15.12, юзер): всплеск объёма/покупок/покупателей против среднего за 5 мин,
+        приток на покупателя, доля продаж, сколько дев уже продал, объём против ликвидности/капы."""
+        def c(k):
+            j = self.fi.get(k)
+            return self.X[:, j] if j is not None else np.full(len(self.X), np.nan, np.float32)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            new = {
+                "x.spike_vol_1m": c("f.1m.vol") / (c("f.5m.vol") / 5),
+                "x.spike_vol_30s": c("f.30s.vol") / (c("f.5m.vol") / 10),
+                "x.spike_buys_30s": c("f.30s.b") / (c("f.5m.b") / 10),
+                "x.spike_uniq_1m": c("f.1m.uniq") / (c("f.5m.uniq") / 5),
+                "x.net_per_buyer_5m": c("f.5m.net") / c("f.5m.uniq"),
+                "x.sell_share_1m": c("f.1m.s") / (c("f.1m.b") + c("f.1m.s")),
+                "x.dev_sold_share": c("f.dev_sell_sol") / c("f.dev_buy_sol"),
+                "x.vol5m_to_liq": c("f.5m.vol") / c("f.liq_sol"),
+                "x.vol5m_to_mcap": c("f.5m.vol") / c("f.mcap_sol"),
+            }
+        cols = [np.where(np.isfinite(v), v, np.nan).astype(np.float32) for v in new.values()]
+        self.X = np.hstack([self.X, np.vstack(cols).T])
+        self.feats = list(self.feats) + list(new)
+        self.fi = {k: i for i, k in enumerate(self.feats)}
 
     def exit_ret(self, tp, sl, T):
         """Доходность сделки по плану (тейк tp, стоп sl, выход через T сек) за вычетом COST.

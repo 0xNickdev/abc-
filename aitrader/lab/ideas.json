@@ -1,8 +1,424 @@
 [
- {"src": "mid", "conds": [["f.5m.uniq", ">=", 20], ["f.5m.br", ">=", 0.7]], "exit": [1.0, 0.2, 1800],
-  "why": "перевес покупок и много уникальных покупателей за 5 мин (наш фильтр спроса 10.10)", "source": "own", "missing": []},
- {"src": "mid", "conds": [["f.top10_supply_pct", "<=", 25], ["f.holders_obs", ">=", 150]], "exit": [1.0, 0.35, 3600],
-  "why": "пресет Balanced HOTBOT: без концентрации, 150+ держателей", "source": "usehotbot.com", "missing": ["возраст после миграции"]},
- {"src": "copy", "conds": [["u.bundle_pct", "<=", 0], ["f.launch_bundle_pct", "<=", 5]], "exit": [1.0, 0.2, 900],
-  "why": "arXiv 2601.08641: без бандла в блоке 0", "source": "arxiv.org/abs/2601.08641", "missing": ["t-stat кошелька", "перцентиль цены входа лидера"]}
+ {
+  "src": "mid",
+  "conds": [
+   [
+    "f.5m.uniq",
+    ">=",
+    20
+   ],
+   [
+    "f.5m.br",
+    ">=",
+    0.7
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.2,
+   1800
+  ],
+  "why": "перевес покупок и много уникальных покупателей за 5 мин (наш фильтр спроса 10.10)",
+  "source": "own",
+  "missing": []
+ },
+ {
+  "src": "mid",
+  "conds": [
+   [
+    "f.top10_supply_pct",
+    "<=",
+    25
+   ],
+   [
+    "f.holders_obs",
+    ">=",
+    150
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.35,
+   3600
+  ],
+  "why": "пресет Balanced HOTBOT: без концентрации, 150+ держателей",
+  "source": "usehotbot.com",
+  "missing": [
+   "возраст после миграции"
+  ]
+ },
+ {
+  "src": "copy",
+  "conds": [
+   [
+    "u.bundle_pct",
+    "<=",
+    0
+   ],
+   [
+    "f.launch_bundle_pct",
+    "<=",
+    5
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.2,
+   900
+  ],
+  "why": "arXiv 2601.08641: без бандла в блоке 0",
+  "source": "arxiv.org/abs/2601.08641",
+  "missing": [
+   "t-stat кошелька",
+   "перцентиль цены входа лидера"
+  ]
+ },
+ {
+  "src": "flow",
+  "conds": [
+   [
+    "f.1m.vol",
+    ">=",
+    60
+   ],
+   [
+    "f.1m.br",
+    ">=",
+    0.7
+   ],
+   [
+    "f.5m.uniq",
+    ">=",
+    50
+   ]
+  ],
+  "exit": [
+   0.5,
+   0.2,
+   900
+  ],
+  "why": "всплеск объёма: минутный объём ~2x медианы при доле покупок 70%+ (VOLUME_SPIKE_MULTIPLIER=3 в открытом боте)",
+  "source": "https://glama.ai/mcp/servers/@nirholas/universal-crypto-mcp/blob/2b24f56f5c1847dd14a50a618b98164e511a842f/memecoin-trading-bot/README.md",
+  "missing": [
+   "f.vol_spike = vol_1m / (vol_15m/15) — отношение к своему фону"
+  ]
+ },
+ {
+  "src": "flow",
+  "conds": [
+   [
+    "f.curve_sol",
+    ">=",
+    40
+   ],
+   [
+    "f.5m.b",
+    "<=",
+    60
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.35,
+   1800
+  ],
+  "why": "2602.14860: чем меньше свапов нужно, чтобы дойти до данного vSol, тем выше шанс миграции (сильнейший предиктор)",
+  "source": "https://arxiv.org/html/2602.14860v1",
+  "missing": [
+   "f.swaps_since_launch (всего свапов с запуска)"
+  ]
+ },
+ {
+  "src": "flow",
+  "conds": [
+   [
+    "f.wash_share_5m",
+    "<=",
+    0.6
+   ],
+   [
+    "f.top3_trader_share_5m",
+    "<=",
+    0.25
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.35,
+   1800
+  ],
+  "why": "2602.14860: доля не-ботов τ>=0.7 поднимает P(миграции) 0.638->0.748 при 100 SOL",
+  "source": "https://arxiv.org/html/2602.14860v1",
+  "missing": [
+   "f.nonbot_share по трейдерам"
+  ]
+ },
+ {
+  "src": "flow",
+  "conds": [
+   [
+    "f.curve_sol",
+    "<=",
+    5
+   ],
+   [
+    "f.5m.uniq",
+    ">=",
+    20
+   ],
+   [
+    "f.5m.vbr",
+    ">=",
+    0.6
+   ]
+  ],
+  "exit": [
+   2.0,
+   0.35,
+   1800
+  ],
+  "why": "2602.14860: безубыток buy&hold p>(vSol/115)^2 — входить рано на кривой, когда спрос уже есть",
+  "source": "https://arxiv.org/html/2602.14860v1",
+  "missing": []
+ },
+ {
+  "src": "flow",
+  "conds": [
+   [
+    "f.dev_sells",
+    "<=",
+    0
+   ],
+   [
+    "f.dev_supply_pct",
+    "<=",
+    5
+   ],
+   [
+    "f.top10_supply_pct",
+    "<=",
+    30
+   ]
+  ],
+  "exit": [
+   0.5,
+   0.2,
+   900
+  ],
+  "why": "гайды Axiom/GMGN: dev<=5%, топ-10<30%, дев не продавал",
+  "source": "https://www.publish0x.com/wagmiwhiz/setting-up-your-first-profitable-filter-on-axiom-degen-editi-xeorzgv",
+  "missing": []
+ },
+ {
+  "src": "flow",
+  "conds": [
+   [
+    "f.dev_hold_share",
+    ">=",
+    1
+   ],
+   [
+    "f.dev_sells",
+    "<=",
+    0
+   ],
+   [
+    "f.5m.vol",
+    ">=",
+    70
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.35,
+   1800
+  ],
+  "why": "прокси creator fees: дев держит всё и не продаёт при большом объёме (комиссии копятся, дев заинтересован)",
+  "source": "https://github.com/pump-fun/pump-public-docs",
+  "missing": [
+   "f.dev_fee_accrued_sol",
+   "f.dev_fee_claimed_sol",
+   "f.dev_fee_claims",
+   "f.cashback_mode"
+  ]
+ },
+ {
+  "src": "mid",
+  "conds": [
+   [
+    "f.holders_obs",
+    ">=",
+    300
+   ],
+   [
+    "f.top10_supply_pct",
+    "<=",
+    30
+   ],
+   [
+    "f.5m.vbr",
+    ">=",
+    0.6
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.35,
+   3600
+  ],
+  "why": "Axiom migrated-фильтр: много держателей, топ-10<30%, перевес покупок",
+  "source": "https://www.publish0x.com/wagmiwhiz/setting-up-your-first-profitable-filter-on-axiom-degen-editi-xeorzgv",
+  "missing": [
+   "рост держателей %/час"
+  ]
+ },
+ {
+  "src": "mid",
+  "conds": [
+   [
+    "f.5m.vol",
+    ">=",
+    65
+   ],
+   [
+    "f.dd_from_high_pct",
+    "<=",
+    0.5
+   ],
+   [
+    "f.5m.vbr",
+    ">=",
+    0.7
+   ]
+  ],
+  "exit": [
+   0.5,
+   0.2,
+   1800
+  ],
+  "why": "всплеск объёма с ростом цены = спрос; всплеск при плоской цене = раздача (исключаем)",
+  "source": "https://madeonsol.com/blog/solana-memecoin-exit-strategy-guide",
+  "missing": [
+   "изменение цены за 5м"
+  ]
+ },
+ {
+  "src": "mid",
+  "conds": [
+   [
+    "f.pro_buys_5m",
+    ">=",
+    3
+   ],
+   [
+    "f.tracked_in",
+    ">=",
+    2
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.2,
+   1800
+  ],
+  "why": "smart money/KOL: несколько про-кошельков и отслеживаемых кошельков заходят в 5 мин",
+  "source": "https://www.dextools.io/tutorials/how-to-use-gmgn-smart-money-analytics-tutorial-2026",
+  "missing": [
+   "PnL-рейтинг кошелька"
+  ]
+ },
+ {
+  "src": "mid",
+  "conds": [
+   [
+    "f.crash_1m_max_pct",
+    "<=",
+    10
+   ],
+   [
+    "f.turnover_1h",
+    ">=",
+    0.04
+   ]
+  ],
+  "exit": [
+   0.3,
+   0.15,
+   900
+  ],
+  "why": "2602.14860: правило слива 4 робастных σ — входить только без недавнего обвала при живом обороте",
+  "source": "https://arxiv.org/html/2602.14860v1",
+  "missing": []
+ },
+ {
+  "src": "copy",
+  "conds": [
+   [
+    "f.age_s",
+    ">=",
+    10
+   ],
+   [
+    "f.curve_sol",
+    ">=",
+    5
+   ],
+   [
+    "f.5m.uniq",
+    ">=",
+    10
+   ],
+   [
+    "f.dd_from_high_pct",
+    "<=",
+    10
+   ]
+  ],
+  "exit": [
+   1.0,
+   0.2,
+   900
+  ],
+  "why": "2607.02795 (когорты снайперов): не копировать первые блоки, ждать спрос от не-когорты",
+  "source": "https://arxiv.org/abs/2607.02795",
+  "missing": [
+   "f.cohort_buys (кластеры кошельков-соснайперов)"
+  ]
+ },
+ {
+  "src": "copy",
+  "conds": [
+   [
+    "f.launch_bundle_pct",
+    "<=",
+    0
+   ],
+   [
+    "f.sniper_supply_pct",
+    "<=",
+    0
+   ],
+   [
+    "f.top10_supply_pct",
+    "<=",
+    20
+   ],
+   [
+    "f.5m.uniq",
+    ">=",
+    5
+   ]
+  ],
+  "exit": [
+   0.5,
+   0.15,
+   900
+  ],
+  "why": "MemeTrans: группа бандл-статистик одна из самых ценных; чистый запуск без бандла/снайперов",
+  "source": "https://arxiv.org/html/2602.13480",
+  "missing": [
+   "общий фандер покупателей",
+   "jito bundle id"
+  ]
+ }
 ]

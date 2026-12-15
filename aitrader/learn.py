@@ -55,6 +55,20 @@ def _short_reason(r: str) -> str:
     return (r or "")[:80]
 
 
+def path_add(smp: dict, age: float, ret: float):
+    """15.12: путь цены для проверки трейлинга/частичного тейка в лаборатории — максимум и минимум
+    доходности по корзинам: 30 с первые 30 мин, дальше 120 с. Пропущенные корзины = последняя цена."""
+    k = int(age // 30) if age < 1800 else 60 + int((age - 1800) // 120)
+    ph, pl = smp.setdefault("ph", []), smp.setdefault("pl", [])
+    r = round(ret, 4)
+    while len(ph) <= k:
+        fill = r if len(ph) == k or not ph else smp.get("_pc", r)
+        ph.append(fill)
+        pl.append(fill)
+    ph[k], pl[k] = max(ph[k], r), min(pl[k], r)
+    smp["_pc"] = r
+
+
 class Recorder:
     def __init__(self, out_dir: pathlib.Path | None = None, flow=None, dex_fn=None, sol_usd=None):
         self.out_dir = pathlib.Path(out_dir) if out_dir else None
@@ -239,6 +253,10 @@ class Recorder:
     # ── разметка ──
     def label_tick(self, now: float | None = None) -> int:
         now = now or time.time()
+        # 15.12: свежие токены (src=flow) писались только из GMGN-скана, а он с 19.11 не идёт (бан GMGN) —
+        # в датасете после 19.11 их почти нет. Берём топ потока на каждой разметке (сам _flow_top троттлит).
+        if enabled():
+            self._flow_top(now)
         done = []
         with self.lock:
             items = list(self.pending.values())
@@ -252,6 +270,7 @@ class Recorder:
             age = now - smp["t0"]
             smp["hi"] = max(smp["hi"], ret)
             smp["lo"] = min(smp["lo"], ret)
+            path_add(smp, age, ret)
             for lv in UP:
                 if ret >= lv and str(lv) not in smp["up"]:
                     smp["up"][str(lv)] = round(age)
@@ -282,7 +301,7 @@ class Recorder:
             day = time.strftime("%Y-%m-%d", time.gmtime())
             with open(d / f"samples-{day}.jsonl", "a") as fh:
                 for smp in samples:
-                    out = {k: v for k, v in smp.items() if k not in ("last_px",)}
+                    out = {k: v for k, v in smp.items() if k not in ("last_px", "_pc")}
                     if smp.get("h"):
                         try:
                             import funding

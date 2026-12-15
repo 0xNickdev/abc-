@@ -199,3 +199,15 @@ def test_copy_events_become_samples(tmp_path):
     assert r.copy_scan() == 1
     s = next(iter(r.pending.values()))
     assert s["src"] == "copy" and s["wallet"] == "W1" and not f.copy_events
+
+
+def test_path_buckets():
+    import learn
+    smp = {}
+    learn.path_add(smp, 5, 0.1)
+    learn.path_add(smp, 20, 0.3)
+    learn.path_add(smp, 25, -0.05)
+    learn.path_add(smp, 95, 0.2)          # корзина 3, корзины 1–2 — последняя цена
+    assert smp["ph"] == [0.3, -0.05, -0.05, 0.2] and smp["pl"] == [-0.05, -0.05, -0.05, 0.2]
+    learn.path_add(smp, 1800 + 130, 0.5)  # после 30 мин корзины по 120 с
+    assert len(smp["ph"]) == 62 and smp["ph"][-1] == 0.5
