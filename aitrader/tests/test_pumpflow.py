@@ -553,3 +553,14 @@ def test_ledger_old_rows_extend():
     fl._wallets[USERS[8]] = [0, 3, 1, 0, 0.0]                                 # старая сводка (до 14.12)
     fl._ledger(USERS[8], (10**9, True, 10**9, 90.0, 1), 10**9, 1.0)
     assert len(fl._wallets[USERS[8]]) == pf.LED_LEN and fl._wallets[USERS[8]][pf.LED_HOLD_N] == 1
+
+
+def test_swaps_speed_in_snapshot():
+    f = pf.PumpFlow()
+    now = time.time()
+    mf = f._get("Spd1111111111111111111111111111111111111pump", now)
+    mf.create_slot, mf.real_sol, mf.price_sol = 1, int(30e9), 3e-8
+    for i in range(10):
+        mf.add(now, 1, True, int(3e9), int(1e12), f"u{i}")
+    snap = f.entry_snapshot(mf.mint)
+    assert snap["swaps_total"] == 10 and snap["swaps_curve"] == 10 and snap["curve_sol_per_swap"] == 3.0

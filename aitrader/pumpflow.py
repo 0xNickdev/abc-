@@ -370,7 +370,7 @@ class MintFlow:
                  "last_ts", "buckets", "recent", "users", "tracked", "dev_buy_sol", "dev_sell_sol",
                  "dev_sells", "dev_tok_in", "dev_tok_out", "dev_first_sell", "dev_last_sell", "dev_rebuy_sol",
                  "dev_rebuys", "dev_rebuy_delay", "bal", "reserve_tok", "pool_px", "cost", "candles", "ticks60", "peak_px",
-                 "create_wall", "launch_px", "launch_max10", "rpnl", "open_ts", "nsell", "slot_buyers", "snipers", "sniper_sol", "price_sol", "real_sol", "complete", "venue", "shocks", "odd_curve", "grad_ts")
+                 "create_wall", "launch_px", "launch_max10", "rpnl", "open_ts", "nsell", "slot_buyers", "snipers", "sniper_sol", "price_sol", "real_sol", "complete", "venue", "shocks", "odd_curve", "grad_ts", "nswaps", "nswaps_curve")
 
     def __init__(self, mint: str, now: float):
         self.mint = mint
@@ -414,10 +414,15 @@ class MintFlow:
         self.shocks: collections.deque = collections.deque(maxlen=8)   # (ts, падение цены, доля SOL пула) — крупные продажи
         self.odd_curve = False                      # нестандартная кривая (mayhem-агент: k плывёт, саплай 2 млрд)
         self.grad_ts = 0.0                          # когда МЫ увидели миграцию с кривой (0 = не видели)
+        self.nswaps = 0                             # сделок с тех пор, как видим токен (с создания, если create_slot)
+        self.nswaps_curve = 0                       # из них на кривой (до миграции)
 
     def add(self, now: float, slot: int, is_buy: bool, lamports: int, tokens: int, user: str):
         """Учёт сделки. Для продажи из позиции с известной себестоимостью → (pnl_лампорты, закрыта)."""
         self.last_ts = now
+        self.nswaps += 1
+        if self.venue == "curve":
+            self.nswaps_curve += 1
         t0 = int(now // BUCKET_S * BUCKET_S)
         if not self.buckets or self.buckets[-1][0] != t0:
             self.buckets.append([t0, 0, 0, 0, 0])
@@ -948,7 +953,8 @@ class PumpFlow:
         """Форма цены и мотивация держателей: обвалы за час, откат от пика, всплеск запуска,
         по какой цене вошли топ-25 (чем дешевле — тем сильнее соблазн слить)."""
         out = dict(crash_1m_max_pct=None, dd_from_high_pct=None, launch_x10s=None,
-                   top25_basis_pct=None, top25_profit_x=None, holders_obs=None,
+                   top25_basis_pct=None, top25_profit_x=None, holders_obs=None, swaps_total=None, swaps_curve=None,
+                   curve_sol_per_swap=None,
                    wash_share_5m=None, top3_trader_share_5m=None, lp_mc_ratio=None, turnover_1h=None)
         now = time.time()
         # накрутка (как «organic volume» у Mobula): объём кошельков, что за 5 мин и купили, и
@@ -976,6 +982,13 @@ class PumpFlow:
         if mf.create_slot:
             out["holders_obs"] = sum(1 for v in mf.bal.values() if v > 0)
         pros = [u for u, v in mf.bal.items() if v > 0 and self.is_pro(u)]
+        # 15.12 (arXiv 2602.14860): скорость набора кривой — сколько сделок ушло на текущий SOL кривой;
+        # меньше сделок на SOL = крупные живые покупатели, сильнейший предиктор миграции. Только при полной истории.
+        if mf.create_slot:
+            out["swaps_total"] = mf.nswaps
+            out["swaps_curve"] = mf.nswaps_curve
+            rs = mf.real_sol / 1e9
+            out["curve_sol_per_swap"] = round(rs / mf.nswaps_curve, 4) if mf.nswaps_curve and rs > 0 else None
         out["pro_in"] = len(pros)
         out["pro_buys_5m"] = sum(1 for r in mf.recent if r[0] >= now - 300 and r[2] and self.is_pro(r[4]))
         out["launch_bundle_max"] = out["launch_bundle_wallets"] = out["launch_bundle_pct"] = None
@@ -1235,6 +1248,7 @@ class PumpFlow:
                                    "sniper_supply_pct", "crash_1m_max_pct", "dd_from_high_pct", "launch_x10s", "top25_basis_pct",
                                    "top25_profit_x", "dev_prev_tokens", "dev_prev_migrated", "dev_prev_rugs",
                                    "dev_prev_best_mcap_sol", "dev_migration_rate", "holders_obs", "wash_share_5m",
+                                   "swaps_total", "swaps_curve", "curve_sol_per_swap",
                                    "top3_trader_share_5m", "lp_mc_ratio", "turnover_1h", "pool_canonical", "pool_count",
                                    "pro_in", "pro_buys_5m", "launch_bundle_max", "launch_bundle_wallets",
                                    "launch_bundle_pct")}
