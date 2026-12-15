@@ -373,3 +373,20 @@ def test_old_book_gets_tp_body_once(tmp_path):
     e2 = cs.CopySnipe(tmp_path)
     e2.load_all()
     assert e2.books[PK].cfg["copy"]["tp_pct"] == 0
+
+
+def test_operator_apply_file(tmp_path):
+    import json
+    e, f = mk(tmp_path)
+    other = "Xth1111111111111111111111111111111111111111"
+    e.set_source(PK, "leader", other, name="old")
+    new = "New1111111111111111111111111111111111111111"
+    (tmp_path / PK / "copysnipe_apply.json").write_text(json.dumps(
+        {"copy": {"entry_delay_s": 1.0}, "only_leaders": True, "leaders": [{"address": new, "name": "HOLD 1"}]}))
+    e2 = cs.CopySnipe(tmp_path)
+    e2.load_all()
+    b = e2.books[PK]
+    assert b.cfg["copy"]["entry_delay_s"] == 1.0
+    assert b.source("copy", new)["enabled"] and not b.source("copy", other)["enabled"]
+    assert not b.source("copy", LEADER)["enabled"]
+    assert not (tmp_path / PK / "copysnipe_apply.json").exists()

@@ -199,6 +199,8 @@ class CopySnipe:
                     b = Book(d.name, d)
                     b.load()
                     self.books[d.name] = b
+            for b in list(self.books.values()):
+                self._apply_file(b)
             self.rebuild_hooks()
             self.rebuild_keep()
 
@@ -606,6 +608,32 @@ class CopySnipe:
                 b.cfg[kind].update(d)
             b.save()
             return _copy.deepcopy(b.cfg)
+
+    def _apply_file(self, b: "Book"):
+        """Одноразовая команда оператора (15.12, юзер: «делай сам»): copysnipe_apply.json в папке книги
+        применяется при старте и удаляется. {"copy": {...настройки}, "only_leaders": true,
+        "leaders": [{"address", "name"}]} — only_leaders выключает всех остальных лидеров."""
+        f = b._f("copysnipe_apply.json")
+        if not f or not f.exists():
+            return
+        try:
+            cmd = json.loads(f.read_text())
+            f.unlink()
+        except (OSError, ValueError):
+            return
+        try:
+            if cmd.get("copy"):
+                self.patch_config(b.pk, {"copy": cmd["copy"]})
+            want = {x["address"]: x.get("name") for x in cmd.get("leaders") or [] if valid_address(x.get("address", ""))}
+            if cmd.get("only_leaders"):
+                for s in list(b.leaders):
+                    if s.get("address") not in want and s.get("enabled"):
+                        self.set_source(b.pk, "leader", s["address"], enabled=False)
+            for a, name in want.items():
+                self.set_source(b.pk, "leader", a, name=name, enabled=True)
+            b.log(time.time(), f"operator apply: {len(want)} leaders, config {sorted((cmd.get('copy') or {}))}", "copy")
+        except ValueError as e:
+            b.log(time.time(), f"operator apply failed: {e}", "copy")
 
     def set_source(self, pk: str, kind: str, address: str, name=None, enabled=None, size_sol=None,
                    remove: bool = False) -> dict:
