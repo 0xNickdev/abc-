@@ -221,16 +221,22 @@ def test_discovery_filters(tmp_path):
     f = FakeFlow()
     now = 1_000_000.0
     L = 1e9
+    hold = lambda: [10, 6000, 0, 1, 5, 3, 1, 0, 0, 4, 0, 0, int(now - 86400)]   # 10 позиций, медиана 1–5 мин
+    flip = [10, 200, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, int(now - 86400)]           # 80% короче 30 с
     f._wallets = {
-        "good": [50 * L, 100, 70, 900 * L, now - 3600],
-        "mevbot": [500 * L, 9000, 6000, 1e6 * L, now],           # >5000 закрытых — бот
-        "fewtrades": [50 * L, 10, 9, 10 * L, now],
-        "loser": [50 * L, 100, 40, 10 * L, now],
-        "stale": [50 * L, 100, 70, 10 * L, now - 4 * 86400],
-        "small": [5 * L, 100, 70, 10 * L, now],
+        "good": [50 * L, 100, 70, 900 * L, now - 3600] + hold(),
+        "better": [80 * L, 200, 120, 900 * L, now - 3600] + hold(),
+        "mevbot": [500 * L, 9000, 6000, 1e6 * L, now] + hold(),            # >1500 закрытых — бот
+        "fewtrades": [50 * L, 10, 9, 10 * L, now] + hold(),
+        "loser": [50 * L, 100, 40, 10 * L, now] + hold(),
+        "stale": [50 * L, 100, 70, 10 * L, now - 4 * 86400] + hold(),
+        "small": [2 * L, 100, 70, 10 * L, now] + hold(),
+        "flipper": [50 * L, 100, 70, 900 * L, now] + flip,
+        "noprofile": [50 * L, 100, 70, 900 * L, now],
+        **{f"farm{i}": [40 * L, 1100, 980, 600 * L, now] + hold() for i in range(3)},   # ферма одинаковых ботов
     }
     t = cs.top_traders(f, now=now)
-    assert [r["address"] for r in t] == ["good"] and t[0]["pnl_sol"] == 50.0
+    assert [r["address"] for r in t] == ["better", "good"] and t[1]["pnl_sol"] == 50.0
     r = dict(ts=now - 86400, peak=400, last=390, done=False, dev_out=False)
     rug = dict(ts=now - 86400, peak=100, last=5, done=False, dev_out=True)
     f._creators = {"hitter": [r, r, rug], "two": [r, r], "old": [dict(r, ts=now - 40 * 86400)] * 3}

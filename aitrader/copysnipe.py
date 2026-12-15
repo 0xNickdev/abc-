@@ -964,7 +964,7 @@ def wallet_profile(l, now: float | None = None) -> dict | None:
                 buckets=dict(zip(("lt30s", "30s_1m", "1_5m", "5_30m", "ge30m"), bk)))
 
 
-def top_holders(flow, n: int = 100, now: float | None = None) -> list:
+def top_holders(flow, n: int = 300, now: float | None = None) -> list:
     """Кошельки, которых есть смысл копировать с задержкой: держат (медиана ≥1 мин), выходят лесенкой,
     в плюсе именно на позициях ≥1 мин. Нужны ≥10 позиций с известным входом (копится с 14.12)."""
     now = time.time() if now is None else now
@@ -982,13 +982,16 @@ def top_holders(flow, n: int = 100, now: float | None = None) -> list:
             continue
         out.append(dict(address=addr, pnl_sol=round(l[0] / 1e9, 2), closed=l[1], winrate=round(l[2] / l[1], 3),
                         volume_sol=round(l[3] / 1e9, 1), last_ts=round(l[4]), **prof))
-    out.sort(key=lambda r: (-r["long_pnl_sol"] * (0.5 + r["ladder_share"])))
+    out.sort(key=lambda r: -r["long_pnl_sol"])          # по PnL сверху вниз (юзер 15.12)
     return out[:n]
 
 
-def top_traders(flow, n: int = 100, now: float | None = None) -> list:
-    """Прибыльные кошельки по своему потоку: 20–5000 закрытых (выше — почти всегда арб/MEV-бот),
-    winrate ≥ 0.55, pnl ≥ 10 SOL, активность за 3 дня. Только pump.fun + PumpSwap, с начала учёта."""
+def top_traders(flow, n: int = 300, now: float | None = None) -> list:
+    """Прибыльные кошельки-люди по своему потоку, по PnL сверху вниз (15.12, юзер: «не флиперы, не боты»):
+    15–1500 закрытых (выше — арб/MEV), winrate ≥55%, PnL ≥3 SOL, активность за 3 дня; по профилю удержания
+    (≥8 позиций с известным входом): медиана удержания ≥1 мин, позиций короче 30 с ≤25% (не флипер),
+    ≤40 позиций в день, снайп ≤30%, свои токены ≤5% (не бот/не дев). Фермы одинаковых ботов (≥3 кошелька
+    с почти одинаковыми закрытыми/винрейтом/доходностью) выкидываем целиком."""
     now = time.time() if now is None else now
     out = []
     for addr, l in _items(getattr(flow, "_wallets", {}) or {}):
@@ -996,16 +999,24 @@ def top_traders(flow, n: int = 100, now: float | None = None) -> list:
             pnl, closed, wins, vol, last = l[0], l[1], l[2], l[3], l[4]
         except (TypeError, IndexError):
             continue
-        if not 20 <= closed <= 5000 or pnl < 10e9 or now - last > 3 * 86400:
+        if not 15 <= closed <= 1500 or pnl < 3e9 or now - last > 3 * 86400 or wins < 0.55 * closed:
             continue
-        wr = wins / closed
-        if wr < 0.55:
+        prof = wallet_profile(l, now)
+        if not prof or prof["hold_n"] < 8 or prof["median_hold_s"] < 60:
             continue
-        prof = wallet_profile(l) or {}
-        out.append(dict(address=addr, pnl_sol=round(pnl / 1e9, 2), closed=closed, winrate=round(wr, 3),
-                        avg_pnl_sol=round(pnl / 1e9 / closed, 3), volume_sol=round(vol / 1e9, 1), last_ts=round(last),
-                        median_hold_s=prof.get("median_hold_s"), ladder_share=prof.get("ladder_share"),
-                        hold_n=prof.get("hold_n", 0)))
+        if prof["buckets"]["lt30s"] > 0.25 * prof["hold_n"] or (prof["per_day"] or 0) > 40:
+            continue
+        if prof["snipe_share"] > 0.3 or prof["own_share"] > 0.05:
+            continue
+        cost = (vol - pnl) / 2
+        out.append(dict(address=addr, pnl_sol=round(pnl / 1e9, 2), closed=closed, winrate=round(wins / closed, 3),
+                        roi=round(pnl / cost, 3) if cost > 0 else None, avg_pnl_sol=round(pnl / 1e9 / closed, 3),
+                        volume_sol=round(vol / 1e9, 1), last_ts=round(last), median_hold_s=prof["median_hold_s"],
+                        avg_hold_s=prof["avg_hold_s"], ladder_share=prof["ladder_share"], per_day=prof["per_day"],
+                        hold_n=prof["hold_n"]))
+    key = lambda r: (r["closed"] // 60, int(r["winrate"] / 0.03), int((r["roi"] or 0) / 0.03))
+    farm = collections.Counter(key(r) for r in out)
+    out = [r for r in out if farm[key(r)] < 3]
     out.sort(key=lambda r: -r["pnl_sol"])
     return out[:n]
 
