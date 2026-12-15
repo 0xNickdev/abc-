@@ -70,7 +70,7 @@ def test_grad_rules():
     assert appmod._grad_rules(dict(ok, holders_obs=None), 45) == "holders_unknown"
     assert appmod._grad_rules(ok, 12) == "buyers_h1"
     assert appmod._grad_rules(dict(ok, top10_supply_pct=40), 45) == "top10"
-    assert appmod._grad_rules(dict(ok, top1_supply_pct=15), 45) == "whale"
+    assert appmod._grad_rules(dict(ok, top1_supply_pct=7), 45) == "whale"
     assert appmod._grad_rules(dict(ok, sniper_supply_pct=45), 45) == "snipers"
 
 
@@ -132,3 +132,20 @@ def test_scan_picks_fresh_graduate(tmp_path, monkeypatch):
     assert dec["size_sol"] == 0.5 and dec["min_buy_ratio"] == 0
     assert dec["features"]["market"] == "graduated" and dec["features"]["holders"] == 200
     assert dec["features"]["grad_age_s"] == pytest.approx(120, abs=2)
+
+
+def test_scan_skips_rugged_ticker(tmp_path, monkeypatch):
+    from test_app import _mu_client
+    _mu_client(tmp_path, monkeypatch)
+    f = pumpflow.PumpFlow()
+    f._started_at = time.time() - 7200
+    monkeypatch.setattr(appmod.pumpflow, "FLOW", f)
+    monkeypatch.setattr(appmod.pumpcurve, "sol_usd", lambda: 150.0)
+    monkeypatch.setattr(appmod, "_mid_dex", lambda ms: {})
+    monkeypatch.setattr(appmod.zooai, "enabled", lambda: False)
+    mf = _pool(f, MINT)
+    mf.symbol = "FRENS"
+    monkeypatch.setattr(appmod, "_RUG_SYMS", {"frens": time.time()})
+    s = appmod.ST
+    monkeypatch.setattr(s, "positions", [])
+    assert appmod.screen_market("sol", s, "graduated")["decisions"] == []

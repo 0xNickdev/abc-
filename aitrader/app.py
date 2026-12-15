@@ -2567,7 +2567,8 @@ GRAD_MIN_LIQ = float(os.getenv("ABC_GRAD_MIN_LIQ", "15000") or 0)
 GRAD_HOLDERS = int(os.getenv("ABC_GRAD_HOLDERS", "150") or 0)
 GRAD_BUYERS_H1 = int(os.getenv("ABC_GRAD_BUYERS_H1", "30") or 0)
 GRAD_TOP10_MAX = float(os.getenv("ABC_GRAD_TOP10_MAX", "25") or 0)
-GRAD_TOP1_MAX = float(os.getenv("ABC_GRAD_TOP1_MAX", "10") or 0)
+# 15.12: за первые 23 сделки все 3 рага (−99%) — с крупнейшим держателем 8.5–9.8%, у остальных 20 ≤5.2% → 6%
+GRAD_TOP1_MAX = float(os.getenv("ABC_GRAD_TOP1_MAX", "6") or 0)
 GRAD_SNIPERS_MAX = float(os.getenv("ABC_GRAD_SNIPERS_MAX", "40") or 0)
 GRAD_SIZE_SOL = float(os.getenv("ABC_GRAD_SIZE_SOL", "0.5") or 0)
 
@@ -2861,6 +2862,9 @@ def screen_market(chain: str, s: UserSession | None = None, mkt: str = "mid") ->
         if flow_warm < FLOW_WARM_S or not ((snap.get("5m") or {}).get("b")):
             continue
         if MK.get("grad"):                             # свои правила пресета, без модели рагов/агентов
+            if _rugged_symbol(d.get("sym") or fm.get("symbol")):
+                hot_cut["rugged_ticker"] = hot_cut.get("rugged_ticker", 0) + 1
+                continue                               # 15.12: FRENS куплен второй раз через 24 мин после рага
             h1 = pumpflow.FLOW.metrics(m, 3600) or {}
             why = _grad_rules(snap, h1.get("unique_buyers"))
             if why:
@@ -3757,7 +3761,7 @@ def do_sell(address: str, fraction: float = 1.0, reason: str | None = None,
         # и всё ещё «триггерит» → бот перекупает тот же CA каждый тик (6 входов в MERT
         # за 11 минут на одном дампе). Ручных покупок не касается.
         _RECENT_EXITS[(s.pubkey, p["address"])] = (time.time(), pnl)   # wall: переживает рестарт
-        if p.get("market") == "mid" and pnl <= -0.6:
+        if p.get("market") in ("mid", "graduated") and pnl <= -0.6:
             _note_rugged_symbol(p.get("symbol"))            # раг → тикер в чёрный список (копии)
         if len(_RECENT_EXITS) > 2000:
             _RECENT_EXITS.pop(next(iter(_RECENT_EXITS)))
