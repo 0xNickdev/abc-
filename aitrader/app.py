@@ -2570,6 +2570,7 @@ GRAD_TOP10_MAX = float(os.getenv("ABC_GRAD_TOP10_MAX", "25") or 0)
 # 15.12: за первые 23 сделки все 3 рага (−99%) — с крупнейшим держателем 8.5–9.8%, у остальных 20 ≤5.2% → 6%
 GRAD_TOP1_MAX = float(os.getenv("ABC_GRAD_TOP1_MAX", "6") or 0)
 GRAD_SNIPERS_MAX = float(os.getenv("ABC_GRAD_SNIPERS_MAX", "40") or 0)
+GRAD_MAX_CURVE_SWAPS = int(os.getenv("ABC_GRAD_MAX_CURVE_SWAPS", "3") or 0)   # кривая выкуплена ≤N свопами — мимо
 GRAD_SIZE_SOL = float(os.getenv("ABC_GRAD_SIZE_SOL", "0.5") or 0)
 
 def _grad_rules(snap: dict, uniq_h1) -> str | None:
@@ -2580,6 +2581,11 @@ def _grad_rules(snap: dict, uniq_h1) -> str | None:
             return None if v is None else float(v)
         except (TypeError, ValueError):
             return None
+    # 15.12: дев сам выкупает всю кривую 1–3 покупками (85 SOL за своп) → мгновенная миграция и слив в пул
+    # (UpOnly −99%, 2BEATS −34%: на истории Graduated 2 из 2 таких входов в минусе, в среднем −66%)
+    sc = num("swaps_curve")
+    if sc is not None and 0 < sc <= GRAD_MAX_CURVE_SWAPS:
+        return "self_migrated"
     h = num("holders_obs")
     if GRAD_HOLDERS and (h is None or h < GRAD_HOLDERS):
         return "holders" if h is not None else "holders_unknown"

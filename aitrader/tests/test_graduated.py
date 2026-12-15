@@ -72,6 +72,9 @@ def test_grad_rules():
     assert appmod._grad_rules(dict(ok, top10_supply_pct=40), 45) == "top10"
     assert appmod._grad_rules(dict(ok, top1_supply_pct=7), 45) == "whale"
     assert appmod._grad_rules(dict(ok, sniper_supply_pct=45), 45) == "snipers"
+    assert appmod._grad_rules(dict(ok, swaps_curve=1), 45) == "self_migrated"     # дев выкупил кривую сам
+    assert appmod._grad_rules(dict(ok, swaps_curve=772), 45) is None
+    assert appmod._grad_rules(dict(ok, swaps_curve=0), 45) is None                # кривую не видели — не судим
 
 
 class TestGraduatedExits:
