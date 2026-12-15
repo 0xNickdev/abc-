@@ -35,7 +35,10 @@ def mk(tmp_path, copy=None, snipe=None):
     e.attach(f)
     e.set_source(PK, "leader", LEADER, name="whale")
     e.set_source(PK, "dev", DEV, name="devy")
-    e.patch_config(PK, {"copy": dict(enabled=True, **(copy or {})), "snipe": dict(enabled=True, **(snipe or {}))})
+    # старая модель издержек и автоотключения по серии сделок — новые проверяются отдельными тестами
+    cp = dict(enabled=True, entry_premium_pct=0.0, loss_budget_sol=0.0)
+    cp.update(copy or {})
+    e.patch_config(PK, {"copy": cp, "snipe": dict(enabled=True, **(snipe or {}))})
     return e, f
 
 
@@ -521,3 +524,53 @@ def test_add_after_take_profit_does_not_resell(tmp_path):
     assert p["adds"] == 1 and p["tp_done"]
     assert abs(p["units"] - (left + 0.2 / (2.5e-7 * K))) < 1e-6
     assert not any("tp_body" in ev["msg"] for ev in list(e.books[PK].events)[-2:])
+
+
+def test_copy_entry_premium_floor(tmp_path):
+    """16.12: вход копии не дешевле лидер × (1 + entry_premium_pct); замеренный рост за задержку засчитывается."""
+    e, f = mk(tmp_path, copy=dict(entry_premium_pct=15.0))
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    f.px[MINT] = 1.05e-7                          # за задержку цена ушла на +5%
+    e.step(now=103)
+    p = e.books[PK].positions[0]
+    assert abs(p["entry_px"] - 1.05e-7 * (1 + cs.FEE + 0.10)) < 1e-15
+    assert cs.copy_slip(dict(entry_premium_pct=15.0), 1.3e-7, 1e-7) == cs.SLIP   # убежала выше — минимум SLIP
+    assert cs.copy_slip(dict(entry_premium_pct=0.0), 1e-7, 1e-7) == cs.SLIP
+
+
+def test_auto_off_by_loss_budget(tmp_path):
+    """16.12: выключение по бюджету убытка: −0.5 SOL с включения, а не ≥10 сделок."""
+    e, f = mk(tmp_path, copy=dict(loss_budget_sol=0.3, size_sol=0.2, buy_once_per_token=False))
+    src = e.books[PK].source("copy", LEADER)
+    for i in range(3):
+        m = f"Mnt{i}" + "1" * 37 + "pump"
+        f.px[m] = 1e-7
+        buy(e, f, 100.0 + 10 * i, mint=m)
+        e.step(now=103 + 10 * i)
+        f.px[m] = 0.5e-7
+        sell(e, f, 105 + 10 * i, 1000, mint=m)
+        e.step(now=105 + 10 * i)
+        if i == 0:
+            assert src["enabled"]                 # −0.1 SOL: бюджет не потрачен
+    assert src["enabled"] is False and src["auto_off"]["pnl_sol"] <= -0.3
+
+
+def test_source_stats_ex_top3():
+    tr = [dict(source="a", mint=f"m{i}", pnl_sol=p, pnl_pct=0, hold_s=1) for i, p in enumerate([5, 3, 1, -1, -2])]
+    st = cs.CopySnipe.source_stats(tr)["a"]
+    assert st["pnl_sol"] == 6 and st["pnl_ex3_sol"] == -3
+    assert cs.CopySnipe.source_stats(tr[:3])["a"]["pnl_ex3_sol"] is None
+
+
+def test_apply_file_disable(tmp_path):
+    import json
+    e, f = mk(tmp_path)
+    b = e.books[PK]
+    b.save()
+    other = "Hum1111111111111111111111111111111111111111"
+    (tmp_path / PK / "copysnipe_apply.json").write_text(json.dumps(
+        dict(leaders=[dict(address=other, name="HUM x")], disable=[LEADER])))
+    e._apply_file(b)
+    assert b.source("copy", LEADER)["enabled"] is False and b.source("copy", other)["enabled"]
+    assert not (tmp_path / PK / "copysnipe_apply.json").exists()

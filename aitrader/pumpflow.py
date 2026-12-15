@@ -81,6 +81,18 @@ PUMP_SUPPLY = 1_000_000_000
 STD_CURVE_K = (3.0e25, 3.4e25)
 
 
+def prune_wallets(wallets: dict, now: float, target: float = 0.7) -> dict:
+    """Чистка сводки кошельков (16.12: на проде 324k из 400k были неактивны >7 дн, но оставались — старая
+    чистка держала всех с ≥2 закрытыми, и кап не пускал новых). Оставляем активных за 7 дн и ценных
+    (PnL ≥1 SOL при ≥10 закрытых); если всё ещё больше target·кап — режем самых давно неактивных."""
+    cut = now - 7 * 86400
+    keep = {u: l for u, l in wallets.items() if l[4] >= cut or (l[0] >= 1e9 and l[1] >= 10)}
+    lim = int(WALLETS_CAP * target)
+    if len(keep) > lim:
+        keep = dict(sorted(keep.items(), key=lambda kv: kv[1][4])[-lim:])
+    return keep
+
+
 def enabled() -> bool:
     return os.getenv("ABC_FLOW", "1").strip().lower() not in ("0", "false", "off", "no")
 
@@ -855,9 +867,8 @@ class PumpFlow:
         if now - self._creators_saved > 600:
             self.save_creators()
             self.save_wallets()
-            if len(self._wallets) > WALLETS_CAP * 0.9:    # чистка: давно неактивные одиночки
-                cut = now - 7 * 86400
-                self._wallets = {u: l for u, l in self._wallets.items() if l[1] >= 2 or l[4] >= cut}
+            if len(self._wallets) > WALLETS_CAP * 0.9:
+                self._wallets = prune_wallets(self._wallets, now)
         if len(self._m) > MAX_MINTS:
             for m in [k for k in sorted(self._m, key=lambda k: self._m[k].last_ts) if k not in self.keep][:len(self._m) - MAX_MINTS]:
                 del self._m[m]

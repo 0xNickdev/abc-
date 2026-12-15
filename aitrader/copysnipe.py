@@ -43,7 +43,14 @@ DEFAULTS = dict(
               min_mcap_sol=0.0, max_mcap_sol=0.0, exit_mirror=True, sl_pct=30.0, tp_pct=100.0, tp_body=True,
               trail_pct=30.0,
               max_hold_min=240.0, auto_off=True, auto_off_min_trades=10, min_leader_hold_s=60.0,
-              skip_odd_curve=True, max_bundle_pct=0.0, max_premium_pct=0.0, max_adds=3),
+              skip_odd_curve=True, max_bundle_pct=0.0, max_premium_pct=0.0, max_adds=3,
+              # 16.12 (гайд Hood Hunt): реальная надбавка входа копии к цене лидера — медиана +15% (другие
+              # копировщики, задержка слота); в бумаге по потоку у нас медиана +0.6% → результат завышен.
+              # Вход копии считаем не дешевле лидер × (1 + entry_premium_pct) (+ комиссия).
+              entry_premium_pct=15.0,
+              # выключение лидера по бюджету убытка (гайд: 0.5 SOL тест / 2 SOL работа), а не по серии сделок;
+              # 0 — старое правило «≥auto_off_min_trades сделок в минусе»
+              loss_budget_sol=0.5),
     snipe=dict(enabled=False, size_sol=0.1, max_open=5, entry_delay_s=1.5, sl_pct=35.0, tp_x=2.0, tp_sell_frac=0.5,
                trail_pct=30.0, exit_on_dev_sell=True, max_hold_min=30.0, max_per_dev_per_hour=3,
                # 15.12: снайп по фильтрам (не по списку девов) — принципы входа кошельков blizz1/blizz3, разобранных
@@ -68,7 +75,7 @@ RANGES = {
     "tp_x": (1.05, 100.0, float), "tp_sell_frac": (0.05, 1.0, float), "max_per_dev_per_hour": (1, 100, int),
     "auto_off_min_trades": (3, 1000, int), "max_bundle_pct": (0.0, 100.0, float),
     "max_premium_pct": (0.0, 1000.0, float), "min_leader_hold_s": (0.0, 86400.0, float),
-    "max_adds": (0, 20, int),
+    "max_adds": (0, 20, int), "entry_premium_pct": (0.0, 200.0, float), "loss_budget_sol": (0.0, 100.0, float),
     "f_size_sol": (0.01, 5.0, float), "f_max_open": (1, 100, int), "f_min_age_s": (0.0, 86400.0, float),
     "f_max_age_s": (1.0, 86400.0, float), "f_min_mcap_sol": (0.0, 1e6, float), "f_max_mcap_sol": (1.0, 1e6, float),
     "f_min_buy_ratio": (0.0, 1.0, float), "f_max_sells_1m": (0, 10000, int), "f_min_buyers_1m": (0, 10000, int),
@@ -86,6 +93,14 @@ def legs(p: dict) -> dict:
     if lg is None:
         lg = p["legs"] = {p["src"]: p["size_sol"]}
     return lg
+
+
+def copy_slip(c: dict, px: float, sig_px: float | None) -> float:
+    """Доля надбавки к цене потока на входе копии: итог не дешевле лидер × (1 + entry_premium_pct).
+    Часть надбавки уже есть в цене потока на момент нашего входа (рост после покупки лидера)."""
+    want = float(c.get("entry_premium_pct") or 0) / 100
+    seen = (px / sig_px - 1) if sig_px and sig_px > 0 else 0.0
+    return max(SLIP, want - max(0.0, seen))
 
 
 def valid_address(a: str) -> bool:
@@ -553,7 +568,10 @@ class CopySnipe:
                 if why:
                     b.log(now, f"skip: {why}", "copy", q["src_name"], q["mint"], sym)
                     continue
-            entry = px * (1 + FEE + SLIP)
+            slip = SLIP
+            if q["kind"] == "copy":
+                slip = copy_slip(b.cfg["copy"], px, q.get("sig_px"))
+            entry = px * (1 + FEE + slip)
             units = q["size_sol"] / entry
             held = next((p for p in b.positions if p["kind"] == "copy" and p["mint"] == q["mint"]),
                         None) if q["kind"] == "copy" else None
@@ -564,7 +582,7 @@ class CopySnipe:
                 held["size_sol"] = round(held["size_sol"] + q["size_sol"], 9)
                 held["raw_cost"] = raw_cost
                 held["raw_entry"] = raw_cost / held["units0"]
-                held["entry_px"] = held["raw_entry"] * (1 + FEE + SLIP)
+                held["entry_px"] = held["raw_entry"] * (1 + FEE + slip)
                 held["adds"] = int(held.get("adds", 0)) + 1
                 lg = legs(held)
                 lg[q["src"]] = lg.get(q["src"], 0.0) + q["size_sol"]
@@ -590,7 +608,9 @@ class CopySnipe:
             b.positions.append(p)
             b.dirty = True
             changed = True
-            b.log(now, f"entry: {q['size_sol']:g} SOL at {px:.3e} (paper, +{(FEE + SLIP) * 100:.0f}% costs)",
+            if slip != SLIP:
+                p["slip"] = round(slip, 4)
+            b.log(now, f"entry: {q['size_sol']:g} SOL at {px:.3e} (paper, +{(FEE + slip) * 100:.0f}% costs)",
                   q["kind"], q["src_name"], q["mint"], sym)
         return changed
 
@@ -675,8 +695,8 @@ class CopySnipe:
         return bool(prof and prof["hold_n"] >= 10 and prof["median_hold_s"] < min_hold_s)
 
     def _auto_off(self, b: Book, kind: str, addr: str, ts: float):
-        """Источник с ≥N закрытыми сделками копии и суммарным минусом — выключаем (ручное включение
-        обнуляет счёт: считаем только сделки после последнего включения)."""
+        """Лидер, потративший бюджет убытка loss_budget_sol (0 — старое правило: ≥N сделок в минусе), —
+        выключаем. Ручное включение обнуляет счёт: считаем только сделки после последнего включения."""
         c = b.cfg.get(kind) or {}
         if kind != "copy" or not c.get("auto_off"):
             return
@@ -685,14 +705,18 @@ class CopySnipe:
             return
         since = float(src.get("enabled_ts") or 0)
         ts_ = [t for t in b.trades if t["kind"] == kind and t["source"] == addr and t["ts_close"] >= since]
-        if len(ts_) >= int(c.get("auto_off_min_trades") or 10):
-            pnl = sum(t["pnl_sol"] for t in ts_)
-            if pnl < 0:
-                src["enabled"] = False
-                src["auto_off"] = dict(ts=round(ts), n=len(ts_), pnl_sol=round(pnl, 4))
-                b.dirty = True
-                b.log(ts, f"auto-off: {len(ts_)} trades, {pnl:+.3f} SOL", kind, src.get("name") or addr[:6])
-                self._hooks_dirty = True
+        pnl = sum(t["pnl_sol"] for t in ts_)
+        budget = float(c.get("loss_budget_sol") or 0)
+        if budget > 0:
+            hit = pnl <= -budget                   # потратил бюджет убытка с последнего включения
+        else:
+            hit = len(ts_) >= int(c.get("auto_off_min_trades") or 10) and pnl < 0
+        if ts_ and hit:
+            src["enabled"] = False
+            src["auto_off"] = dict(ts=round(ts), n=len(ts_), pnl_sol=round(pnl, 4))
+            b.dirty = True
+            b.log(ts, f"auto-off: {len(ts_)} trades, {pnl:+.3f} SOL", kind, src.get("name") or addr[:6])
+            self._hooks_dirty = True
 
     def _check_exits(self, now) -> bool:
         changed = False
@@ -801,7 +825,8 @@ class CopySnipe:
     def _apply_file(self, b: "Book"):
         """Одноразовая команда оператора (15.12, юзер: «делай сам»): copysnipe_apply.json в папке книги
         применяется при старте и удаляется. {"copy": {...настройки}, "only_leaders": true,
-        "leaders": [{"address", "name"}]} — only_leaders выключает всех остальных лидеров."""
+        "leaders": [{"address", "name"}], "disable": [адрес, …]} — only_leaders выключает всех остальных лидеров,
+        disable — перечисленных."""
         f = b._f("copysnipe_apply.json")
         if not f or not f.exists():
             return
@@ -828,6 +853,9 @@ class CopySnipe:
                         self.set_source(b.pk, "leader", s["address"], enabled=False)
             for a, name in want.items():
                 self.set_source(b.pk, "leader", a, name=name, enabled=True, keep_on=keep.get(a))
+            for a in cmd.get("disable") or []:            # выключить отдельных лидеров (боты, фермы)
+                if b.source("copy", a):
+                    self.set_source(b.pk, "leader", a, enabled=False)
             b.log(time.time(), f"operator apply: {len(want)} leaders, config {sorted((cmd.get('copy') or {}))}", "copy")
         except ValueError as e:
             b.log(time.time(), f"operator apply failed: {e}", "copy")
@@ -880,8 +908,14 @@ class CopySnipe:
             by.setdefault(t["source"], []).append(t)
         out = {}
         for s, ts in by.items():
+            # 16.12 (гайд): плюс копии без 3 лучших токенов — отличает ровного лидера от «одного икса»
+            per_mint: dict[str, float] = {}
+            for t in ts:
+                per_mint[t["mint"]] = per_mint.get(t["mint"], 0.0) + t["pnl_sol"]
+            ex3 = sum(sorted(per_mint.values())[:-3]) if len(per_mint) > 3 else None
             out[s] = dict(n=len(ts), wins=sum(1 for t in ts if t["pnl_sol"] > 0),
                           pnl_sol=round(sum(t["pnl_sol"] for t in ts), 4),
+                          pnl_ex3_sol=round(ex3, 4) if ex3 is not None else None,
                           avg_pnl_pct=round(sum(t["pnl_pct"] for t in ts) / len(ts), 2),
                           median_hold_s=round(statistics.median(t["hold_s"] for t in ts), 1))
         return out
@@ -918,6 +952,7 @@ class CopySnipe:
                             flow_state=fs.get("state", "off"), engine=self._thread is not None or self.flow is not None,
                             events=self.stats["events"], last_event_ts=self.stats["last_event_ts"],
                             errors=self.stats["errors"], fee=FEE, slip=SLIP,
+                            copy_entry_premium_pct=b.cfg["copy"].get("entry_premium_pct"),
                             filter=dict(self.fstats.most_common(12))),
             )
 
@@ -991,7 +1026,7 @@ def top_traders(flow, n: int = 300, now: float | None = None) -> list:
     15–1500 закрытых (выше — арб/MEV), winrate ≥55%, PnL ≥3 SOL, активность за 3 дня; по профилю удержания
     (≥8 позиций с известным входом): медиана удержания ≥1 мин, позиций короче 30 с ≤25% (не флипер),
     ≤40 позиций в день, снайп ≤30%, свои токены ≤5% (не бот/не дев). Фермы одинаковых ботов (≥3 кошелька
-    с почти одинаковыми закрытыми/винрейтом/доходностью) выкидываем целиком."""
+    с почти одинаковыми закрытыми/винрейтом/доходностью) выкидываем целиком, из пары оставляем одного."""
     now = time.time() if now is None else now
     out = []
     for addr, l in _items(getattr(flow, "_wallets", {}) or {}):
@@ -1018,7 +1053,18 @@ def top_traders(flow, n: int = 300, now: float | None = None) -> list:
     farm = collections.Counter(key(r) for r in out)
     out = [r for r in out if farm[key(r)] < 3]
     out.sort(key=lambda r: -r["pnl_sol"])
-    return out[:n]
+    # 16.12 (гайд): дубли одного трейдера — пара кошельков с тем же профилем; копировать оба = двойной
+    # вход в те же токены. Оставляем прибыльнейший, у него в twin — адрес второго.
+    first: dict = {}
+    keep = []
+    for r in out:
+        k = key(r)
+        if k in first:
+            first[k]["twin"] = r["address"]
+            continue
+        first[k] = r
+        keep.append(r)
+    return keep[:n]
 
 
 def top_devs(flow, n: int = 100, now: float | None = None) -> list:

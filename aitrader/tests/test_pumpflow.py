@@ -564,3 +564,17 @@ def test_swaps_speed_in_snapshot():
         mf.add(now, 1, True, int(3e9), int(1e12), f"u{i}")
     snap = f.entry_snapshot(mf.mint)
     assert snap["swaps_total"] == 10 and snap["swaps_curve"] == 10 and snap["curve_sol_per_swap"] == 3.0
+
+
+def test_prune_wallets_drops_stale_keeps_active_and_valuable():
+    """16.12: на проде кап 400k был забит неактивными >7 дн с ≥2 закрытыми — новые не попадали."""
+    import pumpflow as pf
+    now = 1_000_000_000.0
+    old = now - 10 * 86400
+    w = {"stale": [0, 5, 2, 0, old], "fresh": [0, 1, 0, 0, now - 3600],
+         "rich_old": [int(2e9), 30, 20, 0, old], "rich_few": [int(2e9), 3, 3, 0, old]}
+    out = pf.prune_wallets(w, now)
+    assert set(out) == {"fresh", "rich_old"}
+    many = {f"w{i}": [0, 1, 0, 0, now - i] for i in range(int(pf.WALLETS_CAP * 0.7) + 5)}
+    out = pf.prune_wallets(many, now)
+    assert len(out) == int(pf.WALLETS_CAP * 0.7) and "w0" in out and f"w{len(many) - 1}" not in out

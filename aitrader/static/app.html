@@ -702,14 +702,14 @@ h3{font-family:var(--disp);font-weight:400}
       <div class="cs-box">
         <div class="cs-hd"><h3>Copy wallets</h3><small>Mirror their buys and sells</small></div>
         <form class="cs-add" data-kind="leader"><input class="cs-in a" name="address" placeholder="Wallet address" autocomplete="off" spellcheck="false"><input class="cs-in nm" name="name" placeholder="Name" maxlength="32"><button class="cs-btn w">Add</button></form>
-        <div class="cs-tw"><table class="cs-t"><thead><tr><th></th><th>Wallet</th><th class="r">Trades</th><th class="r">Win</th><th class="r">PnL</th><th class="r"></th></tr></thead><tbody id="csLeaders"></tbody></table><div class="cs-pg" id="csLeadersP"></div></div>
+        <div class="cs-tw"><table class="cs-t"><thead><tr><th></th><th>Wallet</th><th class="r">Trades</th><th class="r">Win</th><th class="r">PnL</th><th class="r hm" title="Copy PnL without the 3 best tokens: steady leader or one lucky hit">Ex top 3</th><th class="r"></th></tr></thead><tbody id="csLeaders"></tbody></table><div class="cs-pg" id="csLeadersP"></div></div>
         <div id="csLeadersEmpty" class="cs-empty">Add a wallet to start copying</div>
         <div class="cs-set" id="csCopySet"></div>
       </div>
       <div class="cs-box">
         <div class="cs-hd"><h3>Snipe devs</h3><small>Buy their next launch</small></div>
         <form class="cs-add" data-kind="dev"><input class="cs-in a" name="address" placeholder="Dev address" autocomplete="off" spellcheck="false"><input class="cs-in nm" name="name" placeholder="Name" maxlength="32"><button class="cs-btn w">Add</button></form>
-        <div class="cs-tw"><table class="cs-t"><thead><tr><th></th><th>Dev</th><th class="r">Trades</th><th class="r">Win</th><th class="r">PnL</th><th class="r"></th></tr></thead><tbody id="csDevs"></tbody></table><div class="cs-pg" id="csDevsP"></div></div>
+        <div class="cs-tw"><table class="cs-t"><thead><tr><th></th><th>Dev</th><th class="r">Trades</th><th class="r">Win</th><th class="r">PnL</th><th class="r hm" title="PnL without the 3 best tokens">Ex top 3</th><th class="r"></th></tr></thead><tbody id="csDevs"></tbody></table><div class="cs-pg" id="csDevsP"></div></div>
         <div id="csDevsEmpty" class="cs-empty">Add a dev to snipe their next launch</div>
         <div class="cs-set" id="csSnipeSet"></div>
       </div>
@@ -1972,7 +1972,8 @@ const CS_FIELDS = {
   copy: [['size_sol', 'Size, SOL', .01], ['max_open', 'Max open', 1], ['entry_delay_s', 'Delay, s', .1], ['sl_pct', 'Stop loss, %', 1],
     ['tp_pct', 'Take profit, % (0 off)', 1], ['trail_pct', 'Trail after take profit, % (0 off)', 1], ['max_hold_min', 'Max hold, min', 1],
     ['min_mcap_sol', 'Min mcap, SOL (0 off)', 1], ['max_mcap_sol', 'Max mcap, SOL (0 off)', 1], ['exit_mirror', 'Mirror leader exits'], ['tp_body', 'At take profit sell only the stake'], ['buy_once_per_token', 'Buy each token once'],
-    ['max_adds', 'Repeat buys added to position (0 off)', 1]],
+    ['max_adds', 'Repeat buys added to position (0 off)', 1], ['entry_premium_pct', 'Paper: entry at least this % above leader', 1],
+    ['auto_off', 'Auto-disable losing leaders'], ['loss_budget_sol', 'Disable leader after losing, SOL (0: after 10 losing trades)', .1]],
   snipe: [['size_sol', 'Size, SOL', .01], ['max_open', 'Max open', 1], ['entry_delay_s', 'Delay, s', .1], ['sl_pct', 'Stop loss, %', 1],
     ['tp_x', 'Take profit at x', .1], ['tp_sell_frac', 'Sell at TP (share)', .05], ['trail_pct', 'Trail rest, %', 1], ['max_hold_min', 'Max hold, min', 1],
     ['max_per_dev_per_hour', 'Max per dev / hour', 1], ['exit_on_dev_sell', 'Exit when dev sells'],
@@ -1995,7 +1996,7 @@ function csSrcRows(list, stats, kind) {
     const st = stats[s.address] || {}; const wr = st.n ? Math.round(100 * st.wins / st.n) + '%' : '-';
     return [s.address, `<td><button class="cs-sw" role="switch" data-src="${kind}" data-a="${esc(s.address)}" aria-checked="${s.enabled !== false}" aria-label="Enabled"></button></td>
       <td><b>${esc(s.name || csShort(s.address))}</b> <span class="muted csn">${esc(csShort(s.address))}</span>${csCp(s.address)}${csGmA(s.address)}</td>
-      <td class="r">${st.n || 0}</td><td class="r">${wr}</td><td class="r ${csSign(st.pnl_sol)}">${csSol(st.pnl_sol)}</td>
+      <td class="r">${st.n || 0}</td><td class="r">${wr}</td><td class="r ${csSign(st.pnl_sol)}">${csSol(st.pnl_sol)}</td><td class="r hm ${csSign(st.pnl_ex3_sol)}">${st.pnl_ex3_sol == null ? '-' : csSol(st.pnl_ex3_sol)}</td>
       <td class="r"><button class="cs-ib" data-rm="${kind}" data-a="${esc(s.address)}" title="Remove" aria-label="Remove">${CS_IC.x}</button></td>`];
   });
 }
@@ -2041,7 +2042,7 @@ function renderDisc() {
     <td class="r">${Math.round(r.ladder_share * 100)}%</td><td class="r hm">${r.hold_n}</td><td class="r hm">${csAgo(r.last_ts)}</td>
     <td class="r">${mine.has(r.address) ? '<span class="muted">added</span>' : `<button class="cs-btn" data-add="leader" data-a="${esc(r.address)}">+ Copy</button>`}</td>`]));
   $('csDiscHE').hidden = hold.length > 0; $('csDiscHE').textContent = 'Collecting hold times since 14 Dec: a wallet needs 10+ positions with a known entry';
-  csRows($('csDiscT'), csPaged('csDiscT', x.traders.slice().sort((a, b) => b.pnl_sol - a.pnl_sol)).map(r => [r.address, `<td><span class="csn">${esc(csShort(r.address))}</span>${csCp(r.address)}${csGmA(r.address)}</td>
+  csRows($('csDiscT'), csPaged('csDiscT', x.traders.slice().sort((a, b) => b.pnl_sol - a.pnl_sol)).map(r => [r.address, `<td><span class="csn">${esc(csShort(r.address))}</span>${csCp(r.address)}${csGmA(r.address)}${r.twin ? ` <span class="muted" title="Same profile as ${esc(r.twin)}: likely one trader with two wallets, the twin is hidden">+twin</span>` : ''}</td>
     <td class="r ${csSign(r.pnl_sol)}">${csSol(r.pnl_sol, 1)}</td><td class="r">${r.roi == null ? '-' : Math.round(r.roi * 100) + '%'}</td><td class="r">${Math.round(r.winrate * 100)}%</td><td class="r hm">${holdTxt(r.median_hold_s || 0)}</td><td class="r hm">${r.closed}</td><td class="r hm">${csAgo(r.last_ts)}</td>
     <td class="r">${mine.has(r.address) ? '<span class="muted">added</span>' : `<button class="cs-btn" data-add="leader" data-a="${esc(r.address)}">+ Copy</button>`}</td>`]));
   $('csDiscTE').hidden = x.traders.length > 0; $('csDiscTE').textContent = 'No wallet passes yet: 55% win, 3 SOL PnL, median hold 1 min+, under 40 positions a day, active in 3 days, bot farms removed';
