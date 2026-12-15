@@ -390,3 +390,15 @@ def test_operator_apply_file(tmp_path):
     assert b.source("copy", new)["enabled"] and not b.source("copy", other)["enabled"]
     assert not b.source("copy", LEADER)["enabled"]
     assert not (tmp_path / PK / "copysnipe_apply.json").exists()
+
+
+def test_operator_apply_reset_trades(tmp_path):
+    import json
+    e, f = mk(tmp_path)
+    (tmp_path / PK / "copysnipe_trades.jsonl").write_text('{"pnl_sol": -1}\n')
+    (tmp_path / PK / "copysnipe_apply.json").write_text(json.dumps({"reset_trades": True}))
+    e2 = cs.CopySnipe(tmp_path)
+    e2.load_all()
+    assert e2.books[PK].trades == [] or len(e2.books[PK].trades) == 0
+    assert not (tmp_path / PK / "copysnipe_trades.jsonl").exists()
+    assert list((tmp_path / PK).glob("copysnipe_trades.jsonl.bak-*"))

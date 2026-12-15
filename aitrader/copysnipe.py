@@ -622,6 +622,11 @@ class CopySnipe:
         except (OSError, ValueError):
             return
         try:
+            if cmd.get("reset_trades"):                   # обнулить статистику: журнал сделок — в архив
+                t = b._f("copysnipe_trades.jsonl")
+                if t and t.exists():
+                    t.rename(t.with_name(f"copysnipe_trades.jsonl.bak-{time.strftime('%m%d-%H%M', time.gmtime())}"))
+                b.trades.clear()
             if cmd.get("copy"):
                 self.patch_config(b.pk, {"copy": cmd["copy"]})
             want = {x["address"]: x.get("name") for x in cmd.get("leaders") or [] if valid_address(x.get("address", ""))}
