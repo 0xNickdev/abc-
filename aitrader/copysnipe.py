@@ -43,10 +43,23 @@ DEFAULTS = dict(
               min_mcap_sol=0.0, max_mcap_sol=0.0, exit_mirror=True, sl_pct=30.0, tp_pct=100.0, tp_body=True,
               trail_pct=30.0,
               max_hold_min=240.0, auto_off=True, auto_off_min_trades=10, min_leader_hold_s=60.0,
-              skip_odd_curve=True, max_bundle_pct=0.0, max_premium_pct=0.0),
+              skip_odd_curve=True, max_bundle_pct=0.0, max_premium_pct=0.0, max_adds=3),
     snipe=dict(enabled=False, size_sol=0.1, max_open=5, entry_delay_s=1.5, sl_pct=35.0, tp_x=2.0, tp_sell_frac=0.5,
-               trail_pct=30.0, exit_on_dev_sell=True, max_hold_min=30.0, max_per_dev_per_hour=3),
+               trail_pct=30.0, exit_on_dev_sell=True, max_hold_min=30.0, max_per_dev_per_hour=3,
+               # 15.12: снайп по фильтрам (не по списку девов) — принципы входа кошельков blizz1/blizz3, разобранных
+               # по их 737 закрытым позициям за 8 дн: свежий токен на кривой (1–5 мин), капа 55–400 SOL,
+               # покупки преобладают, мало продаж, нет крупных снайперов/бандла, дев не продавал.
+               # Выход как у них: лесенка по 20% на 2x/3x/5x/10x, остаток едет на трейле; стоп −30%.
+               filter_on=False, f_size_sol=0.1, f_max_open=15, f_min_age_s=20.0, f_max_age_s=300.0,
+               f_min_mcap_sol=55.0, f_max_mcap_sol=400.0, f_min_buy_ratio=0.7, f_max_sells_1m=12,
+               f_min_buyers_1m=8, f_max_sniper_pct=5.0, f_max_top1_pct=12.0, f_no_dev_sell=True,
+               f_sl_pct=30.0, f_tp_frac=0.2, f_tp1_x=2.0, f_tp2_x=3.0, f_tp3_x=5.0, f_tp4_x=10.0,
+               f_trail_pct=40.0, f_max_hold_min=360.0),
 )
+FILTER_SRC = "filter"
+FILTER_SCAN_S = 2.0      # как часто перебираем свежие токены потока
+FILTER_RECHECK_S = 5.0   # один токен не проверяем чаще
+FILTER_MAX_EVAL = 80     # срезов за один проход (entry_snapshot не бесплатный)
 # допустимые диапазоны (мин, макс, тип); bool — отдельно
 RANGES = {
     "size_sol": (0.01, 5.0, float), "max_open": (1, 50, int), "entry_delay_s": (0.0, 30.0, float),
@@ -55,7 +68,24 @@ RANGES = {
     "tp_x": (1.05, 100.0, float), "tp_sell_frac": (0.05, 1.0, float), "max_per_dev_per_hour": (1, 100, int),
     "auto_off_min_trades": (3, 1000, int), "max_bundle_pct": (0.0, 100.0, float),
     "max_premium_pct": (0.0, 1000.0, float), "min_leader_hold_s": (0.0, 86400.0, float),
+    "max_adds": (0, 20, int),
+    "f_size_sol": (0.01, 5.0, float), "f_max_open": (1, 100, int), "f_min_age_s": (0.0, 86400.0, float),
+    "f_max_age_s": (1.0, 86400.0, float), "f_min_mcap_sol": (0.0, 1e6, float), "f_max_mcap_sol": (1.0, 1e6, float),
+    "f_min_buy_ratio": (0.0, 1.0, float), "f_max_sells_1m": (0, 10000, int), "f_min_buyers_1m": (0, 10000, int),
+    "f_max_sniper_pct": (0.0, 100.0, float), "f_max_top1_pct": (0.0, 100.0, float), "f_sl_pct": (0.0, 95.0, float),
+    "f_tp_frac": (0.0, 1.0, float), "f_tp1_x": (0.0, 1000.0, float), "f_tp2_x": (0.0, 1000.0, float),
+    "f_tp3_x": (0.0, 1000.0, float), "f_tp4_x": (0.0, 1000.0, float), "f_trail_pct": (0.0, 95.0, float),
+    "f_max_hold_min": (1.0, 10080.0, float),
 }
+
+
+def legs(p: dict) -> dict:
+    """Чьи входы сидят в позиции копии: лидер → вложенные SOL (ещё не вышедшие). Повторные входы
+    (тот же или другой лидер, тот же токен) суммируются в одну позицию (15.12, юзер)."""
+    lg = p.get("legs")
+    if lg is None:
+        lg = p["legs"] = {p["src"]: p["size_sol"]}
+    return lg
 
 
 def valid_address(a: str) -> bool:
@@ -76,6 +106,7 @@ class Book:
         self.events: collections.deque = collections.deque(maxlen=EVENTS_KEEP)
         self.bought: dict[str, float] = {}        # "лидер:минт" → ts (buy_once_per_token)
         self.dev_hits: dict[str, list] = {}        # дев → ts наших снайп-входов (лимит в час)
+        self.fseen: dict[str, float] = {}          # минт → ts входа снайпа по фильтрам (один вход на токен)
         self.next_id = 1
         self.dirty = False
 
@@ -101,6 +132,7 @@ class Book:
                 self.positions = list(d.get("positions") or [])
                 self.bought = dict(d.get("bought") or {})
                 self.dev_hits = dict(d.get("dev_hits") or {})
+                self.fseen = dict(d.get("fseen") or {})
                 self.next_id = int(d.get("next_id") or 1)
             except (OSError, ValueError):
                 pass
@@ -120,8 +152,10 @@ class Book:
             return
         if len(self.bought) > BOUGHT_KEEP:
             self.bought = dict(sorted(self.bought.items(), key=lambda kv: kv[1])[-BOUGHT_KEEP:])
+        if len(self.fseen) > BOUGHT_KEEP:
+            self.fseen = dict(sorted(self.fseen.items(), key=lambda kv: kv[1])[-BOUGHT_KEEP:])
         d = dict(cfg=self.cfg, leaders=self.leaders, devs=self.devs, positions=self.positions,
-                 bought=self.bought, dev_hits=self.dev_hits, next_id=self.next_id)
+                 bought=self.bought, dev_hits=self.dev_hits, fseen=self.fseen, next_id=self.next_id)
         try:
             f.parent.mkdir(parents=True, exist_ok=True)
             tmp = f.with_suffix(".tmp")
@@ -166,6 +200,8 @@ class CopySnipe:
         self._disc: dict = {}
         self.stats = dict(events=0, last_event_ts=0.0, ticks=0, errors=0, error="")
         self._hooks_dirty = False
+        self._fscan_ts = 0.0
+        self._fchk: dict[tuple, float] = {}        # (pk, минт) → когда проверяли фильтром
 
     # ── запуск / хуки ──
     def start(self, flow, users_dir=None):
@@ -218,7 +254,10 @@ class CopySnipe:
         with self.lock:
             for b in self.books.values():
                 users.update(s["address"] for s in b.leaders if s.get("enabled", True))
-                users.update(p["src"] for p in b.positions)      # открытые позиции — ждём выход лидера/дева
+                for p in b.positions:                              # открытые позиции — ждём выход лидера/дева
+                    if p.get("mode") == "filter":
+                        continue
+                    users.update(legs(p) if p["kind"] == "copy" else (p["src"],))
                 d = {s["address"] for s in b.devs if s.get("enabled", True)}
                 devs |= d
             users |= devs                          # продажи дева идут через trade_hook
@@ -271,6 +310,9 @@ class CopySnipe:
                     changed |= self._handle_trade(*ev[1:])
                 else:
                     changed |= self._handle_create(*ev[1:])
+            if now - self._fscan_ts >= FILTER_SCAN_S:
+                self._fscan_ts = now
+                self._scan_filter(now)
             changed |= self._fill_pending(now)
             changed |= self._check_exits(now)
             for b in self.books.values():
@@ -284,9 +326,9 @@ class CopySnipe:
             self.rebuild_hooks()
 
     # ── сигналы ──
-    def _open_count(self, b: Book, kind: str) -> int:
-        return (sum(1 for p in b.positions if p["kind"] == kind)
-                + sum(1 for q in self.pending if q["pk"] == b.pk and q["kind"] == kind))
+    def _open_count(self, b: Book, kind: str, mode: str = "") -> int:
+        return (sum(1 for p in b.positions if p["kind"] == kind and (p.get("mode") or "") == mode)
+                + sum(1 for q in self.pending if q["pk"] == b.pk and q["kind"] == kind and (q.get("mode") or "") == mode))
 
     def _handle_trade(self, mint, user, is_buy, tokens, px, ts) -> bool:
         key = (user, mint)
@@ -310,14 +352,21 @@ class CopySnipe:
                 c = b.cfg["copy"]
                 name = src.get("name") or user[:6]
                 if is_buy:
+                    held = next((p for p in b.positions if p["kind"] == "copy" and p["mint"] == mint), None)
+                    pend = [q for q in self.pending if q["pk"] == b.pk and q["kind"] == "copy" and q["mint"] == mint]
+                    # повторный вход (тот же или другой лидер) в токен, где у нас уже есть позиция/заявка —
+                    # докупка в ту же позицию, не новая строка
+                    add = held is not None or bool(pend)
+                    n_in = (int(held.get("adds", 0)) + 1 if held else 0) + len(pend)
                     if not c["enabled"] or not src.get("enabled", True):
                         pass
-                    elif c["buy_once_per_token"] and f"{user}:{mint}" in b.bought:
+                    elif any(q["src"] == user for q in pend):
+                        b.log(ts, "skip: entry already pending", "copy", name, mint, sym)
+                    elif add and n_in > int(c.get("max_adds", 3)):
+                        b.log(ts, f"skip: max adds ({int(c.get('max_adds', 3))})", "copy", name, mint, sym)
+                    elif not add and c["buy_once_per_token"] and f"{user}:{mint}" in b.bought:
                         b.log(ts, "skip: already bought", "copy", name, mint, sym)
-                    elif any(p["kind"] == "copy" and p["src"] == user and p["mint"] == mint for p in b.positions) or \
-                            any(q["pk"] == b.pk and q["src"] == user and q["mint"] == mint for q in self.pending):
-                        b.log(ts, "skip: position already open", "copy", name, mint, sym)
-                    elif self._open_count(b, "copy") >= int(c["max_open"]):
+                    elif not add and self._open_count(b, "copy") >= int(c["max_open"]):
                         b.log(ts, "skip: max_open", "copy", name, mint, sym)
                     elif c.get("min_leader_hold_s") and self._fast_leader(user, float(c["min_leader_hold_s"])):
                         b.log(ts, f"skip: leader median hold < {c['min_leader_hold_s']:g}s", "copy", name, mint, sym)
@@ -335,7 +384,8 @@ class CopySnipe:
                             if c["buy_once_per_token"]:
                                 b.bought[f"{user}:{mint}"] = ts
                                 b.dirty = True
-                            b.log(ts, f"signal: leader bought, entering in {c['entry_delay_s']:g}s", "copy", name, mint, sym)
+                            b.log(ts, f"signal: leader {'added' if add else 'bought'}, "
+                                      f"{'adding' if add else 'entering'} in {c['entry_delay_s']:g}s", "copy", name, mint, sym)
                 else:
                     if sell_all:
                         n0 = len(self.pending)
@@ -344,11 +394,18 @@ class CopySnipe:
                         if len(self.pending) < n0:
                             b.log(ts, "skip: leader sold before our fill", "copy", name, mint, sym)
                     if c["exit_mirror"]:
-                        for p in [p for p in b.positions if p["kind"] == "copy" and p["src"] == user and p["mint"] == mint]:
+                        for p in [p for p in b.positions if p["kind"] == "copy" and p["mint"] == mint and user in legs(p)]:
+                            lg = legs(p)
+                            share = lg[user] / (sum(lg.values()) or 1.0)   # его доля в общей позиции
                             if sell_all:
-                                changed |= self._close(b, p, ts, "mirror")
+                                lg.pop(user, None)
+                                if not lg:
+                                    changed |= self._close(b, p, ts, "mirror")
+                                else:
+                                    changed |= self._sell_part(b, p, share, ts, "mirror")
                             else:
-                                changed |= self._sell_part(b, p, frac, ts, "mirror")
+                                lg[user] *= (1 - frac)
+                                changed |= self._sell_part(b, p, share * frac, ts, "mirror")
             # ── снайп: продажа дева ──
             if not is_buy:
                 dsrc = b.source("snipe", user)
@@ -388,6 +445,84 @@ class CopySnipe:
                   "snipe", sname, mint, symbol)
         return False
 
+    # ── снайп по фильтрам ──
+    @staticmethod
+    def _filter_block(c: dict, s: dict) -> str | None:
+        """Причина отказа по срезу entry_snapshot или None — токен проходит фильтр снайпа."""
+        if not s:
+            return "no snapshot"
+        age = s.get("age_s")
+        if age is None or not c["f_min_age_s"] <= age <= c["f_max_age_s"]:
+            return "age"
+        mc = s.get("mcap_sol") or 0
+        if not c["f_min_mcap_sol"] <= mc <= c["f_max_mcap_sol"]:
+            return "mcap"
+        if c.get("f_no_dev_sell", True) and (s.get("dev_sells") or 0) > 0:
+            return "dev sold"
+        m1 = s.get("1m") or {}
+        if (m1.get("br") or 0) < c["f_min_buy_ratio"]:
+            return "buy ratio"
+        if (m1.get("s") or 0) > c["f_max_sells_1m"]:
+            return "sells 1m"
+        if (m1.get("uniq") or 0) < c["f_min_buyers_1m"]:
+            return "buyers 1m"
+        sn = max(s.get("sniper_supply_pct") or 0, s.get("launch_bundle_pct") or 0)
+        if c["f_max_sniper_pct"] and sn > c["f_max_sniper_pct"]:
+            return "snipers/bundle"
+        if c["f_max_top1_pct"] and (s.get("top1_supply_pct") or 0) > c["f_max_top1_pct"]:
+            return "top1"
+        return None
+
+    def _scan_filter(self, now: float):
+        flow = self.flow
+        if flow is None or not hasattr(flow, "curve_candidates"):
+            return
+        n_eval = 0
+        for b in self.books.values():
+            c = b.cfg["snipe"]
+            if not (c["enabled"] and c.get("filter_on")):
+                continue
+            try:
+                cands = flow.curve_candidates(c["f_min_mcap_sol"], c["f_max_mcap_sol"], 0.0,
+                                              min_age_s=c["f_min_age_s"], max_age_s=c["f_max_age_s"],
+                                              active_s=60, std_only=True)
+            except Exception:
+                continue
+            busy = {p["mint"] for p in b.positions} | {q["mint"] for q in self.pending if q["pk"] == b.pk}
+            for row in cands:
+                mint = row[0]
+                if mint in b.fseen or mint in busy:
+                    continue
+                if self._open_count(b, "snipe", "filter") >= int(c["f_max_open"]):
+                    break
+                k = (b.pk, mint)
+                if now - self._fchk.get(k, 0) < FILTER_RECHECK_S:
+                    continue
+                if n_eval >= FILTER_MAX_EVAL:
+                    return
+                self._fchk[k] = now
+                n_eval += 1
+                try:
+                    snap = flow.entry_snapshot(mint)
+                except Exception:
+                    snap = None
+                if self._filter_block(c, snap):
+                    continue
+                sym = self._sym(mint)
+                feats = {kk: snap.get(kk) for kk in self.FEAT_KEYS}
+                m1 = snap.get("1m") or {}
+                feats.update(b1m=m1.get("b"), s1m=m1.get("s"), br1m=m1.get("br"), uniq1m=m1.get("uniq"))
+                b.fseen[mint] = now
+                b.dirty = True
+                self.pending.append(dict(pk=b.pk, kind="snipe", mode="filter", src=FILTER_SRC, src_name="FILTER",
+                                         mint=mint, symbol=sym, size_sol=float(c["f_size_sol"]), sig_ts=now,
+                                         fill_at=now + float(c["entry_delay_s"]), feats=feats))
+                b.log(now, f"signal: filter passed (age {snap.get('age_s')}s, mcap {snap.get('mcap_sol') or 0:.0f} SOL, "
+                           f"buys {m1.get('br')}, sells1m {m1.get('s')}), entering in {c['entry_delay_s']:g}s",
+                      "snipe", "FILTER", mint, sym)
+        if len(self._fchk) > 50000:
+            self._fchk = {k: v for k, v in self._fchk.items() if now - v < 600}
+
     # ── заполнение входов ──
     def _fill_pending(self, now) -> bool:
         due = [q for q in self.pending if q["fill_at"] <= now]
@@ -404,7 +539,7 @@ class CopySnipe:
             if px is None:
                 b.log(now, "skip: no price in stream at fill time", q["kind"], q["src_name"], q["mint"], sym)
                 continue
-            feats = None
+            feats = q.get("feats")
             if q["kind"] == "copy":
                 feats = self._entry_feats(q["mint"], px, q.get("sig_px"))
                 why = self._copy_block(b.cfg["copy"], feats)
@@ -413,9 +548,35 @@ class CopySnipe:
                     continue
             entry = px * (1 + FEE + SLIP)
             units = q["size_sol"] / entry
+            held = next((p for p in b.positions if p["kind"] == "copy" and p["mint"] == q["mint"]),
+                        None) if q["kind"] == "copy" else None
+            if held is not None:                   # докупка: средняя цена, общий размер, доля лидера
+                raw_cost = held.get("raw_cost", held["raw_entry"] * held["units0"]) + px * units
+                held["units"] += units
+                held["units0"] += units
+                held["size_sol"] = round(held["size_sol"] + q["size_sol"], 9)
+                held["raw_cost"] = raw_cost
+                held["raw_entry"] = raw_cost / held["units0"]
+                held["entry_px"] = held["raw_entry"] * (1 + FEE + SLIP)
+                held["adds"] = int(held.get("adds", 0)) + 1
+                lg = legs(held)
+                lg[q["src"]] = lg.get(q["src"], 0.0) + q["size_sol"]
+                if q["src_name"] not in held.setdefault("src_names", [held["src_name"]]):
+                    held["src_names"].append(q["src_name"])
+                if held.get("tp_done") and held["size_sol"] > held["proceeds"]:
+                    held["tp_done"] = False        # тело снова не вынуто — тейк «тело на +N%» снова в силе
+                b.dirty = True
+                changed = True
+                b.log(now, f"add: +{q['size_sol']:g} SOL at {px:.3e}, total {held['size_sol']:g} SOL, "
+                           f"avg {held['raw_entry']:.3e} (paper)", "copy", q["src_name"], q["mint"], sym)
+                continue
             p = dict(id=b.next_id, kind=q["kind"], src=q["src"], src_name=q["src_name"], mint=q["mint"], symbol=sym,
                      size_sol=q["size_sol"], ts_open=now, sig_ts=q["sig_ts"], raw_entry=px, entry_px=entry,
                      units0=units, units=units, proceeds=0.0, peak_px=px, last_px=px, tp_done=False, paper=True)
+            if q["kind"] == "copy":
+                p["legs"] = {q["src"]: q["size_sol"]}
+            if q.get("mode"):
+                p["mode"] = q["mode"]
             if feats:
                 p["feats"] = feats
             b.next_id += 1
@@ -455,6 +616,11 @@ class CopySnipe:
                    pnl_sol=round(pnl, 6), pnl_pct=round(100 * pnl / p["size_sol"], 2) if p["size_sol"] else 0.0,
                    peak_pct=round(100 * (p["peak_px"] / p["raw_entry"] - 1), 2) if p["raw_entry"] else 0.0,
                    reason=reason, hold_s=round(ts - p["ts_open"], 1), paper=True)
+        if p.get("adds"):
+            rec["adds"] = p["adds"]
+            rec["sources"] = p.get("src_names") or [p["src_name"]]
+        if p.get("mode"):
+            rec["mode"] = p["mode"]
         if p.get("feats"):
             rec["feats"] = p["feats"]
         b.append_trade(rec)
@@ -508,7 +674,7 @@ class CopySnipe:
         if kind != "copy" or not c.get("auto_off"):
             return
         src = b.source(kind, addr)
-        if not src or not src.get("enabled", True):
+        if not src or not src.get("enabled", True) or src.get("keep_on"):
             return
         since = float(src.get("enabled_ts") or 0)
         ts_ = [t for t in b.trades if t["kind"] == kind and t["source"] == addr and t["ts_close"] >= since]
@@ -534,13 +700,29 @@ class CopySnipe:
                         b.dirty = True
                 cur = px if px is not None else p["last_px"]
                 e = p["raw_entry"]
-                if now - p["ts_open"] >= float(c["max_hold_min"]) * 60:
+                flt = p.get("mode") == "filter"
+                if now - p["ts_open"] >= float(c["f_max_hold_min" if flt else "max_hold_min"]) * 60:
                     changed |= self._close(b, p, now, "timeout")
                     continue
                 if px is None:
                     continue
-                if c["sl_pct"] and cur <= e * (1 - c["sl_pct"] / 100):
+                sl = c["f_sl_pct" if flt else "sl_pct"]
+                if sl and cur <= e * (1 - sl / 100):
                     changed |= self._close(b, p, now, "sl")
+                    continue
+                if flt:
+                    # лесенка: по f_tp_frac исходного объёма на каждой ступени; после первой — трейл от пика
+                    steps = [x for x in (c["f_tp1_x"], c["f_tp2_x"], c["f_tp3_x"], c["f_tp4_x"]) if x and x > 1]
+                    i = int(p.get("tp_i", 0))
+                    if i < len(steps) and cur >= e * steps[i]:
+                        p["tp_i"] = i + 1
+                        p["tp_done"] = True
+                        b.dirty = True
+                        frac = min(1.0, c["f_tp_frac"] * p["units0"] / p["units"]) if p["units"] > 0 else 1.0
+                        if frac > 0:
+                            changed |= self._sell_part(b, p, frac, now, f"tp{i + 1} {steps[i]:g}x")
+                    elif p.get("tp_done") and c["f_trail_pct"] and cur <= p["peak_px"] * (1 - c["f_trail_pct"] / 100):
+                        changed |= self._close(b, p, now, "trail")
                     continue
                 if p["kind"] == "copy":
                     # 14.12: на +tp_pct забираем тело (вложенное), остаток — на трейлинге от пика и выходе за лидером.
@@ -629,19 +811,22 @@ class CopySnipe:
                 b.trades.clear()
             if cmd.get("copy"):
                 self.patch_config(b.pk, {"copy": cmd["copy"]})
+            if cmd.get("snipe"):
+                self.patch_config(b.pk, {"snipe": cmd["snipe"]})
             want = {x["address"]: x.get("name") for x in cmd.get("leaders") or [] if valid_address(x.get("address", ""))}
+            keep = {x["address"]: bool(x["keep_on"]) for x in cmd.get("leaders") or [] if "keep_on" in x}
             if cmd.get("only_leaders"):
                 for s in list(b.leaders):
                     if s.get("address") not in want and s.get("enabled"):
                         self.set_source(b.pk, "leader", s["address"], enabled=False)
             for a, name in want.items():
-                self.set_source(b.pk, "leader", a, name=name, enabled=True)
+                self.set_source(b.pk, "leader", a, name=name, enabled=True, keep_on=keep.get(a))
             b.log(time.time(), f"operator apply: {len(want)} leaders, config {sorted((cmd.get('copy') or {}))}", "copy")
         except ValueError as e:
             b.log(time.time(), f"operator apply failed: {e}", "copy")
 
     def set_source(self, pk: str, kind: str, address: str, name=None, enabled=None, size_sol=None,
-                   remove: bool = False) -> dict:
+                   remove: bool = False, keep_on=None) -> dict:
         kind = {"leader": "copy", "dev": "snipe", "copy": "copy", "snipe": "snipe"}.get(kind or "")
         if not kind:
             raise ValueError("kind: leader | dev")
@@ -674,6 +859,8 @@ class CopySnipe:
                     s["enabled"] = bool(enabled)
                 if size_sol is not None:
                     s["size_sol"] = size_sol or None
+                if keep_on is not None:
+                    s["keep_on"] = bool(keep_on)       # не выключать автоматически (редкие иксы, низкий winrate)
             b.save()
         self.rebuild_hooks()
         return dict(leaders=b.leaders, devs=b.devs)
@@ -700,7 +887,10 @@ class CopySnipe:
             for p in b.positions:
                 px = self._price(p["mint"]) or p["last_px"]
                 val = p["proceeds"] + p["units"] * px * (1 - FEE - SLIP)
-                opens.append(dict(id=p["id"], kind=p["kind"], source=p["src"], source_name=p["src_name"],
+                names = p.get("src_names") or [p["src_name"]]
+                sname = names[0] + (f" +{len(names) - 1}" if len(names) > 1 else "")
+                opens.append(dict(id=p["id"], kind=p["kind"], source=p["src"], source_name=sname,
+                                  adds=int(p.get("adds", 0)), sources=names, mode=p.get("mode") or "",
                                   mint=p["mint"], symbol=p["symbol"], size_sol=p["size_sol"], entry_px=p["entry_px"],
                                   now_px=px, now_pct=round(100 * (px / p["raw_entry"] - 1), 2),
                                   peak_pct=round(100 * (p["peak_px"] / p["raw_entry"] - 1), 2),

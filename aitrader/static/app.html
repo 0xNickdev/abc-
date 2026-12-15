@@ -1952,10 +1952,19 @@ function csSpark(trades) {
 const CS_FIELDS = {
   copy: [['size_sol', 'Size, SOL', .01], ['max_open', 'Max open', 1], ['entry_delay_s', 'Delay, s', .1], ['sl_pct', 'Stop loss, %', 1],
     ['tp_pct', 'Take profit, % (0 off)', 1], ['trail_pct', 'Trail after take profit, % (0 off)', 1], ['max_hold_min', 'Max hold, min', 1],
-    ['min_mcap_sol', 'Min mcap, SOL (0 off)', 1], ['max_mcap_sol', 'Max mcap, SOL (0 off)', 1], ['exit_mirror', 'Mirror leader exits'], ['tp_body', 'At take profit sell only the stake'], ['buy_once_per_token', 'Buy each token once']],
+    ['min_mcap_sol', 'Min mcap, SOL (0 off)', 1], ['max_mcap_sol', 'Max mcap, SOL (0 off)', 1], ['exit_mirror', 'Mirror leader exits'], ['tp_body', 'At take profit sell only the stake'], ['buy_once_per_token', 'Buy each token once'],
+    ['max_adds', 'Repeat buys added to position (0 off)', 1]],
   snipe: [['size_sol', 'Size, SOL', .01], ['max_open', 'Max open', 1], ['entry_delay_s', 'Delay, s', .1], ['sl_pct', 'Stop loss, %', 1],
     ['tp_x', 'Take profit at x', .1], ['tp_sell_frac', 'Sell at TP (share)', .05], ['trail_pct', 'Trail rest, %', 1], ['max_hold_min', 'Max hold, min', 1],
-    ['max_per_dev_per_hour', 'Max per dev / hour', 1], ['exit_on_dev_sell', 'Exit when dev sells']],
+    ['max_per_dev_per_hour', 'Max per dev / hour', 1], ['exit_on_dev_sell', 'Exit when dev sells'],
+    ['filter_on', 'Snipe by filters (any new token)'], ['f_size_sol', 'Filter: size, SOL', .01], ['f_max_open', 'Filter: max open', 1],
+    ['f_min_age_s', 'Filter: min age, s', 1], ['f_max_age_s', 'Filter: max age, s', 1],
+    ['f_min_mcap_sol', 'Filter: min mcap, SOL', 1], ['f_max_mcap_sol', 'Filter: max mcap, SOL', 1],
+    ['f_min_buy_ratio', 'Filter: min buy share 1m', .05], ['f_max_sells_1m', 'Filter: max sells 1m', 1], ['f_min_buyers_1m', 'Filter: min buyers 1m', 1],
+    ['f_max_sniper_pct', 'Filter: max snipers / bundle, %', .5], ['f_max_top1_pct', 'Filter: max top holder, %', .5], ['f_no_dev_sell', 'Filter: skip if dev sold'],
+    ['f_sl_pct', 'Filter: stop loss, %', 1], ['f_tp_frac', 'Filter: sell per step (share)', .05],
+    ['f_tp1_x', 'Filter: step 1, x', .1], ['f_tp2_x', 'Filter: step 2, x', .1], ['f_tp3_x', 'Filter: step 3, x', .1], ['f_tp4_x', 'Filter: step 4, x', .1],
+    ['f_trail_pct', 'Filter: trail after step 1, %', 1], ['f_max_hold_min', 'Filter: max hold, min', 1]],
 };
 function csForm(kind, cfg) {
   return CS_FIELDS[kind].map(([k, l, st]) => st == null
@@ -1984,7 +1993,7 @@ function renderCS() {
   csSet(he, `<i></i>stream ${ok ? 'live' : esc(h.flow_state)} · ${h.hooked_users} watched`);
   he.title = `Wallets hooked: ${h.hooked_users}, devs: ${h.hooked_devs}, events: ${h.events}`;
   $('csPend').textContent = d.pending ? d.pending + ' entry pending' : 'Live price from our stream';
-  csRows($('csOpen'), d.open.map(p => ['p' + p.id, `<td><span class="cs-k">${p.kind}</span></td><td>${esc(p.source_name)}</td>
+  csRows($('csOpen'), d.open.map(p => ['p' + p.id, `<td><span class="cs-k">${p.mode || p.kind}</span></td><td title="${esc((p.sources || []).join(', '))}">${esc(p.source_name)}</td>
     <td><span class="sym">${esc(p.symbol || csShort(p.mint))}</span>${csCp(p.mint)}${csGmT(p.mint)}</td>
     <td class="r">${p.size_sol}${p.left < 1 ? ' <span class="muted">' + Math.round(p.left * 100) + '%</span>' : ''}</td>
     <td class="r hm">${csPx(p.entry_px)}</td><td class="r ${csSign(p.now_pct)}">${csPct(p.now_pct)}</td><td class="r hm">${csPct(p.peak_pct)}</td>
@@ -1997,7 +2006,7 @@ function renderCS() {
   const ck = JSON.stringify(d.cfg), focused = document.activeElement && document.activeElement.closest && document.activeElement.closest('.cs-set');
   if (ck !== CS.cfgKey && !focused) { CS.cfgKey = ck; csSet($('csCopySet'), csForm('copy', d.cfg.copy)); csSet($('csSnipeSet'), csForm('snipe', d.cfg.snipe)); }
   csRows($('csTrades'), d.trades.map(x => ['t' + x.id + x.kind, `<td><span class="sym">${esc(x.symbol || csShort(x.mint))}</span>${csGmT(x.mint)}</td>
-    <td><span class="cs-k">${x.kind}</span> ${esc(x.source_name)}</td><td class="r ${csSign(x.pnl_sol)}">${csSol(x.pnl_sol, 4)} <span class="muted">${csPct(x.pnl_pct)}</span></td>
+    <td><span class="cs-k">${x.mode || x.kind}</span> ${esc(x.source_name)}${x.adds ? ' <span class="muted">+' + x.adds + '</span>' : ''}</td><td class="r ${csSign(x.pnl_sol)}">${csSol(x.pnl_sol, 4)} <span class="muted">${csPct(x.pnl_pct)}</span></td>
     <td class="r hm">${csPct(x.peak_pct)}</td><td class="r">${esc(x.reason)}</td><td class="r hm">${csAge(x.hold_s)}</td>`]));
   $('csTradesEmpty').hidden = d.trades.length > 0;
   csSet($('csLog'), d.events.map(e => `<div><span class="tm csn">${new Date(e.ts * 1000).toTimeString().slice(0, 8)}</span><span class="src">${esc(e.src)}</span><span class="${e.msg.startsWith('skip') ? 'skip' : ''}">${esc(e.symbol ? e.symbol + ': ' : '')}${esc(e.msg)}</span></div>`).join(''));

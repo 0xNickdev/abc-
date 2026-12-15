@@ -402,3 +402,99 @@ def test_operator_apply_reset_trades(tmp_path):
     assert e2.books[PK].trades == [] or len(e2.books[PK].trades) == 0
     assert not (tmp_path / PK / "copysnipe_trades.jsonl").exists()
     assert list((tmp_path / PK).glob("copysnipe_trades.jsonl.bak-*"))
+
+
+L2 = "Ldr2222222222222222222222222222222222222222"
+
+
+def test_repeat_entries_merge_into_one_position(tmp_path):
+    e, f = mk(tmp_path, copy=dict(entry_delay_s=1.0))
+    e.set_source(PK, "leader", L2, name="two")
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    e.step(now=101.5)
+    f.px[MINT] = 3e-7
+    buy(e, f, 110.0, user=L2)                     # другой лидер — тот же токен
+    e.step(now=111.5)
+    buy(e, f, 120.0)                              # тот же лидер докупает
+    e.step(now=121.5)
+    b = e.books[PK]
+    assert len(b.positions) == 1
+    p = b.positions[0]
+    assert p["adds"] == 2 and abs(p["size_sol"] - 0.6) < 1e-9
+    u1, u2 = 0.2 / (1e-7 * K), 0.2 / (3e-7 * K)
+    assert abs(p["raw_entry"] - (1e-7 * u1 + 3e-7 * 2 * u2) / (u1 + 2 * u2)) < 1e-15
+    assert abs(p["legs"][LEADER] - 0.4) < 1e-9 and abs(p["legs"][L2] - 0.2) < 1e-9
+    snap = e.snapshot(PK)
+    assert snap["open"][0]["source_name"] == "whale +1"
+    assert L2 in f.hook_users
+
+
+def test_merged_mirror_sells_only_leader_share(tmp_path):
+    e, f = mk(tmp_path, copy=dict(entry_delay_s=1.0, tp_pct=0, trail_pct=0))
+    e.set_source(PK, "leader", L2, name="two")
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0, tokens=1000)
+    buy(e, f, 100.5, tokens=1000, user=L2)
+    e.step(now=102.0)
+    p = e.books[PK].positions[0]
+    assert p["adds"] == 1
+    sell(e, f, 110.0, 1000, user=L2)              # второй лидер вышел целиком → продаём его половину
+    e.step(now=110.0)
+    p = e.books[PK].positions[0]
+    assert abs(p["units"] / p["units0"] - 0.5) < 1e-9 and L2 not in p["legs"]
+    sell(e, f, 120.0, 1000)                       # первый вышел → закрыто
+    e.step(now=120.0)
+    assert not e.books[PK].positions
+
+
+def test_max_adds_limits_repeat_entries(tmp_path):
+    e, f = mk(tmp_path, copy=dict(entry_delay_s=1.0, max_adds=1))
+    e.set_source(PK, "leader", L2, name="two")
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    e.step(now=101.5)
+    buy(e, f, 102.0, user=L2)
+    e.step(now=103.5)
+    buy(e, f, 104.0)
+    e.step(now=105.5)
+    p = e.books[PK].positions[0]
+    assert p["adds"] == 1
+    assert any("max adds" in ev["msg"] for ev in e.books[PK].events)
+
+
+GOOD = {"age_s": 90, "mcap_sol": 120, "dev_sells": 0, "sniper_supply_pct": 2, "launch_bundle_pct": 1,
+        "top1_supply_pct": 6, "1m": {"b": 30, "s": 6, "br": 0.8, "uniq": 20}}
+
+
+def test_filter_block_rules():
+    c = cs.DEFAULTS["snipe"]
+    assert cs.CopySnipe._filter_block(c, GOOD) is None
+    for k, v, why in (("age_s", 5, "age"), ("mcap_sol", 900, "mcap"), ("dev_sells", 1, "dev sold"),
+                      ("sniper_supply_pct", 9, "snipers/bundle"), ("top1_supply_pct", 20, "top1")):
+        assert cs.CopySnipe._filter_block(c, dict(GOOD, **{k: v})) == why
+    assert cs.CopySnipe._filter_block(c, dict(GOOD, **{"1m": dict(GOOD["1m"], br=0.5)})) == "buy ratio"
+    assert cs.CopySnipe._filter_block(c, dict(GOOD, **{"1m": dict(GOOD["1m"], s=40)})) == "sells 1m"
+
+
+def test_filter_snipe_enters_and_ladders_out(tmp_path):
+    e, f = mk(tmp_path, snipe=dict(filter_on=True, entry_delay_s=1.0))
+    f.curve_candidates = lambda *a, **k: [(MINT, 120.0, 20.0)]
+    f.entry_snapshot = lambda m: dict(GOOD)
+    f.px[MINT] = 1e-7
+    e.step(now=100.0)
+    e.step(now=101.5)
+    b = e.books[PK]
+    p = b.positions[0]
+    assert p["mode"] == "filter" and p["kind"] == "snipe" and abs(p["size_sol"] - 0.1) < 1e-9
+    e.step(now=110.0)                              # повторно тот же токен не берём
+    assert len(b.positions) == 1 and not e.pending
+    f.px[MINT] = 2.05e-7
+    e.step(now=120.0)
+    assert abs(p["units"] / p["units0"] - 0.8) < 1e-9 and p["tp_i"] == 1
+    f.px[MINT] = 3.1e-7
+    e.step(now=130.0)
+    assert abs(p["units"] / p["units0"] - 0.6) < 1e-9
+    f.px[MINT] = 1.8e-7                            # откат > 40% от пика 3.1 → трейл
+    e.step(now=140.0)
+    assert not b.positions and b.trades[-1]["reason"] == "trail" and b.trades[-1]["mode"] == "filter"
