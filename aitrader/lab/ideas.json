@@ -1,0 +1,8 @@
+[
+ {"src": "mid", "conds": [["f.5m.uniq", ">=", 20], ["f.5m.br", ">=", 0.7]], "exit": [1.0, 0.2, 1800],
+  "why": "перевес покупок и много уникальных покупателей за 5 мин (наш фильтр спроса 10.10)", "source": "own", "missing": []},
+ {"src": "mid", "conds": [["f.top10_supply_pct", "<=", 25], ["f.holders_obs", ">=", 150]], "exit": [1.0, 0.35, 3600],
+  "why": "пресет Balanced HOTBOT: без концентрации, 150+ держателей", "source": "usehotbot.com", "missing": ["возраст после миграции"]},
+ {"src": "copy", "conds": [["u.bundle_pct", "<=", 0], ["f.launch_bundle_pct", "<=", 5]], "exit": [1.0, 0.2, 900],
+  "why": "arXiv 2601.08641: без бандла в блоке 0", "source": "arxiv.org/abs/2601.08641", "missing": ["t-stat кошелька", "перцентиль цены входа лидера"]}
+]

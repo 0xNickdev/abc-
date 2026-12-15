@@ -9,3 +9,4 @@ outputs/users/
 outputs/*.db
 outputs/*.db-wal
 outputs/*.db-shm
+outputs/lab/
