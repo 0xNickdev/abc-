@@ -199,6 +199,7 @@ class CopySnipe:
         self._thread = None
         self._disc: dict = {}
         self.stats = dict(events=0, last_event_ts=0.0, ticks=0, errors=0, error="")
+        self.fstats: collections.Counter = collections.Counter()   # снайп по фильтрам: кандидаты и причины отказа
         self._hooks_dirty = False
         self._fscan_ts = 0.0
         self._fchk: dict[tuple, float] = {}        # (pk, минт) → когда проверяли фильтром
@@ -487,7 +488,9 @@ class CopySnipe:
                                               min_age_s=c["f_min_age_s"], max_age_s=c["f_max_age_s"],
                                               active_s=60, std_only=True)
             except Exception:
+                self.fstats["scan_error"] += 1
                 continue
+            self.fstats["candidates"] += len(cands)
             busy = {p["mint"] for p in b.positions} | {q["mint"] for q in self.pending if q["pk"] == b.pk}
             for row in cands:
                 mint = row[0]
@@ -506,8 +509,12 @@ class CopySnipe:
                     snap = flow.entry_snapshot(mint)
                 except Exception:
                     snap = None
-                if self._filter_block(c, snap):
+                why = self._filter_block(c, snap)
+                self.fstats["checked"] += 1
+                if why:
+                    self.fstats["no: " + why] += 1
                     continue
+                self.fstats["passed"] += 1
                 sym = self._sym(mint)
                 feats = {kk: snap.get(kk) for kk in self.FEAT_KEYS}
                 m1 = snap.get("1m") or {}
@@ -563,8 +570,8 @@ class CopySnipe:
                 lg[q["src"]] = lg.get(q["src"], 0.0) + q["size_sol"]
                 if q["src_name"] not in held.setdefault("src_names", [held["src_name"]]):
                     held["src_names"].append(q["src_name"])
-                if held.get("tp_done") and held["size_sol"] > held["proceeds"]:
-                    held["tp_done"] = False        # тело снова не вынуто — тейк «тело на +N%» снова в силе
+                # тейк не перевзводим: докупка обычно на росте, цена уже выше 2× от новой средней —
+                # перевзвод давал «купил и тут же продал часть» по той же цене (двойные издержки, 15.12 прод)
                 b.dirty = True
                 changed = True
                 b.log(now, f"add: +{q['size_sol']:g} SOL at {px:.3e}, total {held['size_sol']:g} SOL, "
@@ -910,7 +917,8 @@ class CopySnipe:
                             hooked_devs=len(getattr(self.flow, "hook_devs", ()) or ()),
                             flow_state=fs.get("state", "off"), engine=self._thread is not None or self.flow is not None,
                             events=self.stats["events"], last_event_ts=self.stats["last_event_ts"],
-                            errors=self.stats["errors"], fee=FEE, slip=SLIP),
+                            errors=self.stats["errors"], fee=FEE, slip=SLIP,
+                            filter=dict(self.fstats.most_common(12))),
             )
 
     # ── поиск кандидатов в потоке ──

@@ -498,3 +498,20 @@ def test_filter_snipe_enters_and_ladders_out(tmp_path):
     f.px[MINT] = 1.8e-7                            # откат > 40% от пика 3.1 → трейл
     e.step(now=140.0)
     assert not b.positions and b.trades[-1]["reason"] == "trail" and b.trades[-1]["mode"] == "filter"
+
+
+def test_add_after_take_profit_does_not_resell(tmp_path):
+    e, f = mk(tmp_path, copy=dict(entry_delay_s=1.0))
+    f.px[MINT] = 1e-7
+    buy(e, f, 100.0)
+    e.step(now=101.5)
+    f.px[MINT] = 2.5e-7
+    e.step(now=102.0)                             # +150% → тело вынуто
+    p = e.books[PK].positions[0]
+    assert p["tp_done"]
+    left = p["units"]
+    buy(e, f, 110.0)
+    e.step(now=111.5)                             # докупка по 2.5e-7
+    assert p["adds"] == 1 and p["tp_done"]
+    assert abs(p["units"] - (left + 0.2 / (2.5e-7 * K))) < 1e-6
+    assert not any("tp_body" in ev["msg"] for ev in list(e.books[PK].events)[-2:])
