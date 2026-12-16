@@ -7,7 +7,8 @@
 
 Формат: /data/tape/YYYY-MM-DD/HH.tsv.gz, строки через таб:
   T  ts slot mint user b sol_lam tokens vsol vtok real_sol           — сделка на кривой (b: 1 покупка, 0 продажа)
-  A  ts slot mint user b sol_lam tokens pool_sol pool_tok pool        — сделка в пуле PumpSwap (token/SOL)
+  A  ts slot mint user b sol_lam tokens pool_sol pool_tok pool        — сделка в пуле PumpSwap (token/SOL),
+     только токены, мигрировавшие ≤24 ч назад (или виденные на кривой)
   C  ts slot mint creator symbol name                                  — создание токена
   G  ts mint                                                           — кривая завершена (миграция)
 ts — время приёма, секунды с 3 знаками. Запись — в отдельной нити через очередь: поток не ждёт диска;
@@ -25,7 +26,7 @@ import time
 
 QUEUE_MAX = 200_000
 FLUSH_S = 30.0           # реже — лучше сжатие (каждый кусок gzip со своим словарём)
-KEEP_DAYS = int(os.getenv("ABC_TAPE_KEEP_DAYS", "30") or 30)
+KEEP_DAYS = int(os.getenv("ABC_TAPE_KEEP_DAYS", "21") or 21)
 
 
 def enabled() -> bool:

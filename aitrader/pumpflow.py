@@ -760,10 +760,12 @@ class PumpFlow:
             return                                  # не-SOL пулы (USDC и т.п.) не наш сценарий
         if lam <= 0:
             return
-        if self.tape:
-            self.tape.amm(now, slot, mint, d["user"], is_buy, lam, tok, r_sol, r_tok, d["pool"])
         mf = self._get(mint, now)
         old_px = mf.price_sol
+        # в ленту — пул только свежих миграций (≤24 ч) и токенов, что видели на кривой: 87% сделок PumpSwap —
+        # арбитраж по старым токенам, ~2 ГБ/сутки без пользы для лаборатории
+        if self.tape and ((mf.grad_ts and now - mf.grad_ts < 86400) or (not mf.grad_ts and mf.real_sol > 0)):
+            self.tape.amm(now, slot, mint, d["user"], is_buy, lam, tok, r_sol, r_tok, d["pool"])
         dec = (d.get("decs") or {}).get(mint)
         if dec is not None:
             self._dec[mint] = dec
