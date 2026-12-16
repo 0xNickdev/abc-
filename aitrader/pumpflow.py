@@ -569,6 +569,7 @@ class PumpFlow:
         self.stats = dict(state="off", gaps=0, tx=0, trades=0, amm_trades=0, creates=0, completes=0, rejects=0,
                           dropped=0, unmapped_pool=0, non_sol=0, verify_fail=0, lag_ms=None)
         self._lags: collections.deque = collections.deque(maxlen=500)
+        self.tape = None                           # tape.Tape — сырая лента всех сделок (с 16.12)
 
     # ── вход из стрима (нить gRPC: только положить и выйти) ─────────────────
     def submit(self, upd):
@@ -586,6 +587,11 @@ class PumpFlow:
             self._started_at = time.time()
             self.load_creators()
             self.load_wallets()
+            try:                                    # 16.12: сырая лента рынка для лаборатории (tape.py)
+                import tape
+                self.tape = tape.start(self._creators_path().parent / "tape")
+            except Exception:
+                self.tape = None
             self.stats["state"] = "on"
             self._thread = threading.Thread(target=self._loop, daemon=True, name="pumpflow")
             self._thread.start()
@@ -649,6 +655,8 @@ class PumpFlow:
                     if mf:
                         mf.complete = True
                         mf.grad_ts = mf.grad_ts or now
+                    if self.tape:
+                        self.tape.complete(now, d["mint"])
                     self.stats["completes"] += 1
             if now - self._last_gc > 30:
                 self._gc(now)
@@ -690,6 +698,8 @@ class PumpFlow:
         mf.created_ts, mf.create_slot = float(d["ts"]), slot
         mf.create_wall = now
         self.stats["creates"] += 1
+        if self.tape:
+            self.tape.create(now, slot, d["mint"], d["creator"], d["symbol"], d["name"])
         if self.create_hook and mf.creator in self.hook_devs:
             try:
                 self.create_hook(mf.mint, mf.creator, mf.name, mf.symbol, time.time())
@@ -727,6 +737,9 @@ class PumpFlow:
         if not STD_CURVE_K[0] < d["vsol"] * d["vtok"] < STD_CURVE_K[1]:
             mf.odd_curve = True                     # не стандартная кривая pump.fun — помечаем навсегда
         mf.venue = "curve"
+        if self.tape:
+            self.tape.trade(now, slot, d["mint"], d["user"], d["is_buy"], d["sol"], d["tokens"], d["vsol"], d["vtok"],
+                            d["real_sol"])
         mf.tick_price(now)
         self._ledger(d["user"], mf.add(now, slot, d["is_buy"], d["sol"], d["tokens"], d["user"]), d["sol"], now)
         self._track(mf, d["user"], d["is_buy"], d["tokens"], tracked)
@@ -747,6 +760,8 @@ class PumpFlow:
             return                                  # не-SOL пулы (USDC и т.п.) не наш сценарий
         if lam <= 0:
             return
+        if self.tape:
+            self.tape.amm(now, slot, mint, d["user"], is_buy, lam, tok, r_sol, r_tok, d["pool"])
         mf = self._get(mint, now)
         old_px = mf.price_sol
         dec = (d.get("decs") or {}).get(mint)
