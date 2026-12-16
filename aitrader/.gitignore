@@ -10,3 +10,4 @@ outputs/*.db
 outputs/*.db-wal
 outputs/*.db-shm
 outputs/lab/
+outputs/tape/
